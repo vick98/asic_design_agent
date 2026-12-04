@@ -150,9 +150,11 @@ class DependsOnStartTests(RepoTest):
         # M3 确认不了、行 11 也完不成（M3 覆盖行 7–12 要求覆盖停点已送审）。
         name = "depmstone"
         init_sys(self.root, name)
-        force_done(self.root, name, 7)
-        force_done(self.root, name, 8)
-        force_done(self.root, name, 10)
+        # 前置夹具补齐传递依赖（行 11 的闭包含行 1–8、行 12 的闭包含行 9）：
+        # 完成/送审不得越过未定稿的传递依赖，行 1–10 造完成态；测试目的不变——
+        # 行 11 属里程碑完成型且已送审即算定稿，行 12 必须能启动并送审。
+        for sid in range(1, 11):
+            force_done(self.root, name, sid)
         tick_report(self.root, name)      # 行 11 依赖 7、8 已定稿 → 自动启动
         self.assertEqual(stop_row(load_state(self.root, name), 11)["state"], "进行中")
         _midend(self.root, name)

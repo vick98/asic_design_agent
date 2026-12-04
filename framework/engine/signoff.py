@@ -12,6 +12,8 @@ from framework.engine.reviews import (
 )
 from framework.engine.runs import (
     _digest_folder,
+    evidence_run,
+    run_named_artifact,
 )
 from framework.engine.runtime import (
     EngineError,
@@ -63,10 +65,12 @@ def _lint_runs_by_module(state):
 
 
 def _latest_run(state, cap):
-    for run in reversed(state.get("runs") or []):
-        if run.get("capability") == cap:
-            return run
-    return None
+    """签核渲染采信的运行记录：与闸门共用 engine.runs.evidence_run（单一事实源）。
+
+    sim 只认 scenario=sys——pubip 变体回归不得顶掉行 10 的 sys 全量回归，
+    公共 IP 的报告与系统报告因此一致。
+    """
+    return evidence_run(state, cap)
 
 
 def _signoff_blocks(root, name, state, quote):
@@ -131,9 +135,15 @@ def _signoff_blocks(root, name, state, quote):
         lines.append("- 综合：R（无）")
     else:
         checks = synth.get("checks") or {}
-        lines.append("- 综合：%s（面积 %s，latch %s，错误 %s）"
+        binding = ""
+        rel = run_named_artifact(synth, "netlist")
+        if rel or checks.get("netlist"):
+            binding = "；网表 %s（摘要 %s）" % (
+                rel or checks.get("netlist"),
+                str(checks.get("netlist_digest") or "")[:12] or "（未记录）")
+        lines.append("- 综合：%s（面积 %s，latch %s，错误 %s%s）"
                      % (run_head(synth), checks.get("area", "—"),
-                        checks.get("latches", "—"), checks.get("errors", "—")))
+                        checks.get("latches", "—"), checks.get("errors", "—"), binding))
     if sta is None:
         lines.append("- 时序：R（无）")
     else:
@@ -145,8 +155,16 @@ def _signoff_blocks(root, name, state, quote):
                corner.get("setup_wns", "—"), corner.get("hold_wns", "—"),
                corner.get("setup_violations", "—"), corner.get("hold_violations", "—"))
             for index, corner in enumerate(corners)) or "（记录未带分角明细）"
-        lines.append("- 时序：%s（%s；未约束端点 %s）"
-                     % (run_head(sta), detail, checks.get("unconstrained_endpoints", "—")))
+        sta_scope = sta.get("scope") or {}
+        binding = ""
+        if sta_scope.get("netlist") or sta_scope.get("netlist_digest"):
+            src = str(sta_scope.get("netlist_src") or "")
+            binding = "；网表 %s（摘要 %s%s）" % (
+                sta_scope.get("netlist") or "（未记路径）",
+                str(sta_scope.get("netlist_digest") or "")[:12] or "（未记录）",
+                "，依据综合 %s" % src if src else "")
+        lines.append("- 时序：%s（%s；未约束端点 %s%s）"
+                     % (run_head(sta), detail, checks.get("unconstrained_endpoints", "—"), binding))
 
     lines += ["", "## 4. 红线留痕", ""]
     waivers = state.get("waivers") or []

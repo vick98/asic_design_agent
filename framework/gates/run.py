@@ -198,6 +198,7 @@ def _run_gates(root, name, stop_id, state, allow_violation=False):
         findings.extend(_lec_hint_findings(state))
     if "coverage" in gates:
         findings.extend(_coverage_findings(root, name, state))
+    binding = []
     if "synth" in gates or "sta" in gates:
         for cap in ("synth", "sta"):
             if cap not in gates:
@@ -221,6 +222,9 @@ def _run_gates(root, name, stop_id, state, allow_violation=False):
                     "run", cap,
                     "行 11 的 %s 未通过；有违例仍要送审时加 --allow-violation%s" % (cap, _diag_suffix(run)),
                 ))
+        # 综合与 STA 都在本停点才校验配套；发现在 _without_waivers 之后硬拦（见下）。
+        binding = (_midend_binding_findings(root, name, state)
+                   if "synth" in gates and "sta" in gates else [])
     if "signoff" in gates:
         # 签核停点的前置停点：遍历它自己的 depends_on（不写死行 11）。每个前置停点
         # 要么已完成，要么属"由里程碑完成"（动作表 stop_done_milestone）且已送审待
@@ -242,6 +246,9 @@ def _run_gates(root, name, stop_id, state, allow_violation=False):
     if stop["id"] >= 6:
         findings.extend(_trace_findings(base, state))
     findings = _without_waivers(findings, state)
+    # 中端证据链不一致属证据缺失，同 fingerprint 走硬拦：不进上面的豁免收割，
+    # 豁免登记了也不生效，唯一出路是在采信综合产出的网表上重跑 STA。
+    findings.extend(binding)
     # 已确认产物被改动不走豁免：唯一出路是退回该停点重新送审。
     from framework.engine import stale_message, stale_stops
     stale = stale_stops(root, name, state, skip=stop["id"])
@@ -302,16 +309,11 @@ def _finding(rule, where, detail):
 
 
 def _latest(state, cap):
-    for run in reversed(state.get("runs") or []):
-        if run.get("capability") != cap:
-            continue
-        if cap == "sim":
-            # 「最近一次仿真」跳过 scenario 不是 sys 的记录——pubip 变体回归
-            # 不得顶掉行 10 的 sys 全量回归，也不得成为覆盖率的绑定对象。
-            if (run.get("scope") or {}).get("scenario", "sys") != "sys":
-                continue
-        return run
-    return None
+    # 证据选择的单一事实源在 engine.runs.evidence_run：闸门与签核渲染共用一套，
+    # 「最近一次仿真跳过 scenario 不是 sys 的记录——pubip 变体回归不得顶掉行 10
+    # 的 sys 全量回归，也不得成为覆盖率的绑定对象」这条口径只写一处。
+    from framework.engine.runs import evidence_run
+    return evidence_run(state, cap)
 
 
 def _fresh(root, name, run):
@@ -354,6 +356,86 @@ def _diag_suffix(run):
         return ""
     return "；%s（详见运行记录 %s）" % (note, run.get("id") or "")
 
+
+def _midend_binding_findings(root, name, state):
+    """行 11 配套校验：STA 必须跑在采信的那次综合产出的网表内容上。
+
+    综合记录把声明产物的内容摘要落进 checks（profile_run.run_other 的产物实物
+    绑定），STA 记录带 netlist / netlist_digest / netlist_src。发现项在
+    _without_waivers 之后追加（硬拦，豁免登记了也不生效）。两条路径：
+
+    - 现代（综合带 netlist_digest）：声明产物必须能从产物清单解析出来；STA
+      路径与内容摘要齐全；内容摘要一致才算配套——显式 --netlist 指向同一实
+      物的另一位置时按内容放行，摘要不一致（含同名覆盖）一律拦。
+    - 有限兼容（老综合记录没有摘要）：只有路径与来源综合号可比，路径对不上
+      即拦；此时无法回溯校验内容，重跑一次 run synth + run sta 即补齐溯源。
+
+    综合记录完全没有产物溯源（老驱动没声明 synth_products、老记录没有摘要与
+    声明名）时跳过——这是兼容的边界与限制。外部网表可留作调试，但到不了
+    行 11 的证据。
+    """
+    from framework.engine.runs import run_named_artifact
+    synth = _latest(state, "synth")
+    sta = _latest(state, "sta")
+    if not synth or synth.get("status") != "pass" or not sta or sta.get("status") != "pass":
+        return []
+    rel = run_named_artifact(synth, "netlist")
+    synth_digest = str((synth.get("checks") or {}).get("netlist_digest") or "")
+    if not rel and not synth_digest:
+        return []
+    scope = sta.get("scope") or {}
+    sta_id = sta.get("id") or "?"
+    synth_id = synth.get("id") or "?"
+    findings = []
+    src = str(scope.get("netlist_src") or "")
+    netlist = str(scope.get("netlist") or "")
+    sta_digest = str(scope.get("netlist_digest") or "")
+    if not netlist and not sta_digest and not src:
+        # 综合已绑定产物，STA 却没有任何网表溯源：证据缺失，不得静默放行。
+        findings.append(_finding(
+            "midend-chain", "sta",
+            "时序 %s 没有登记网表路径、内容摘要或来源综合号，无法证明跑在综合 %s 产出的网表上；"
+            "在本次综合产出的网表上重跑 STA 补证" % (sta_id, synth_id)))
+        return findings
+    if synth_digest:
+        # 现代路径：综合有产物摘要 → 产物必须可解析，STA 路径与摘要齐全，按内容对齐。
+        if not rel:
+            findings.append(_finding(
+                "midend-chain", "sta",
+                "综合 %s 带产物内容摘要，但产物清单里解析不出声明的网表文件；重跑综合补证"
+                % synth_id))
+        if not netlist:
+            findings.append(_finding(
+                "midend-chain", "sta",
+                "时序 %s 没有登记网表路径，无法与综合 %s 的产物对齐；重跑 STA 补证"
+                % (sta_id, synth_id)))
+        if not sta_digest:
+            findings.append(_finding(
+                "midend-chain", "sta",
+                "时序 %s 只登记了网表路径没有内容摘要（老口径记录），无法证明内容与综合 %s 产出一致；"
+                "重跑 STA 补证" % (sta_id, synth_id)))
+        elif sta_digest != synth_digest:
+            findings.append(_finding(
+                "midend-chain", "sta",
+                "时序 %s 的网表内容摘要与综合 %s 的产出摘要不一致（网表在综合后被同名覆盖"
+                "或 STA 用了旧内容）；在本次综合产出的网表上重跑 STA" % (sta_id, synth_id)))
+        # 摘要一致即同一实物：路径不同（显式 --netlist 指向同一文件的另一位置）按内容放行。
+        return findings
+    # 有限兼容：老综合记录没有内容摘要，只有路径与来源综合号可比。
+    if src and synth.get("id") and src != synth.get("id"):
+        findings.append(_finding(
+            "midend-chain", "sta",
+            "时序 %s 声明依据综合 %s 的网表，采信的综合记录已是 %s；在本次综合产出的网表上重跑 STA"
+            % (sta_id, src, synth_id)))
+    if rel and netlist:
+        want = os.path.normpath(rel if os.path.isabs(rel) else os.path.join(root, rel))
+        got = os.path.normpath(netlist if os.path.isabs(netlist) else os.path.join(root, netlist))
+        if want != got:
+            findings.append(_finding(
+                "midend-chain", "sta",
+                "时序 %s 跑在 %s，不是综合 %s 产出的网表 %s；外部网表可留作调试，不作为行 11 证据"
+                % (sta_id, got, synth_id, want)))
+    return findings
 
 
 def _lint_findings(root, name, state):

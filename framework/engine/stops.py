@@ -18,13 +18,14 @@ from framework.engine.runtime import current_time as now
 from framework.engine.reviews import (
     _clear_module_override, _review_record_ok,
 )
-from framework.engine.runs import (
-    inputs_digest,
+from framework.engine.evidence import (
+    _evidence_digest, _pending_changed, _pending_digest,
+    stale_message, stale_reasons, stale_stops,
 )
 from framework.engine.runtime import (
-    EngineError, SIGNOFF_FOLDER,
-    _covers, _milestone_blocking, decision_blockers as _decision_blockers,
-    _milestone_done_stops, _product_digest,
+    EngineError,
+    _milestone_blocking, decision_blockers as _decision_blockers,
+    _milestone_done_stops, _product_digest, _unsettled_upstream,
     _require_action, _stop_done_ctx, refresh_position as _refresh_position,
 )
 from framework.engine.signoff import _require_gates
@@ -92,8 +93,9 @@ def _send_stop(root, name, state, stop, allow_violation=False):
     sid = int(stop["id"])
     row = stop_row(state, sid)
     _require_gates(root, name, state, stop, allow_violation)
-    # 通过闸门后记下送审摘要；完成时摘要必须一致。
-    row["pending_digest"] = _pending_digest(root, name, stop)
+    # 通过闸门后记下送审摘要（有采信运行的停点带证据段）与证据基线。
+    row["pending_digest"] = _pending_digest(root, name, stop, state)
+    row["evidence_digest"] = _evidence_digest(root, name, state, stop)
     if allow_violation:
         row["allow_violation"] = True
     _clear_module_override(state, sid)
@@ -178,9 +180,8 @@ def _finish_stop(root, name, state, sid, quote=""):
     """
     stop = load()["by_id"][int(sid)]
     row = stop_row(state, sid)
-    pending = row.get("pending_digest") or ""
-    if pending and _pending_digest(root, name, stop) != pending:
-        raise EngineError("送审后产物已改动（停点 %d），退回进行中后重新送审" % sid)
+    if _pending_changed(root, name, state, stop):
+        raise EngineError("送审后产物或采信证据已改动（停点 %d），退回进行中后重新送审" % sid)
     row["done_at"] = now()
     row["confirmed_at"] = row["done_at"]
     if quote:
@@ -192,8 +193,9 @@ def _finish_stop(root, name, state, sid, quote=""):
     # 不再是被级联退回的那一版，recover_cascaded 不应再看到它。
     for key in ("cascaded_at", "cascaded_from", "cascaded_fingerprint"):
         row[key] = ""
-    # 指纹只在闸门通过后写入。
+    # 指纹与采信证据基线只在闸门通过后写入（完成/放行后复核比对这份基线）。
     row["fingerprint"] = _product_digest(root, name, stop)
+    row["evidence_digest"] = _evidence_digest(root, name, state, stop)
     state["position"]["fingerprint"] = row["fingerprint"]
     state["position"]["where"] = "停点 %d %s（%s）" % (sid, stop["name"], DONE)
     state["position"]["next"] = "继续下一未完成停点"
@@ -237,6 +239,7 @@ def auto_complete_check(root, name, state, sid, allow_violation=False):
     过一遍；表里新增前提而展示层还不会表达时，拒绝原因并入 reasons（ok 随之变假）。
     """
     reasons = []
+    row = stop_row(state, int(sid))
     ms = flow_milestone_of_stop(sid) if int(sid) in _milestone_done_stops() else None
     # 闸门（复用唯一入口；allow_violation 的红线校验由 advance 在之前做完）。
     from framework.gates.run import run_gates
@@ -262,6 +265,16 @@ def auto_complete_check(root, name, state, sid, allow_violation=False):
     review_ok, review_reason, review_ref = _review_record_ok(root, name, state, sid)
     if not review_ok:
         reasons.append(review_reason)
+    # 传递依赖定稿：完成与复核恢复（以及送审）都不得越过未定稿的上游；
+    # "行 11 已送审可解锁行 12"例外只在"定稿"判定里给里程碑覆盖停点留了
+    # 已送审这一种（_unsettled_upstream 与 _previous_done 同口径）。
+    # 送审基线的一致性不在这里查：完成落库（_finish_stop）、tick 相位③的
+    # refused 口径、readiness 与 confirm 各自把关，避免同一改动在清单里
+    # 以两种文案重复出现。
+    unsettled = _unsettled_upstream(state, sid)
+    if unsettled:
+        reasons.append("上游停点 %s 未定稿（须已完成，里程碑覆盖停点须已送审）"
+                       % "、".join(str(dep) for dep in unsettled))
     # 执行层：动作表 stop_done_auto 的前提逐条过一遍。reasons 是给 tick/status 展示的
     # 聚合结果，这里不抛异常打断只读路径；表里新增前提而展示层还不会表达时，把它补进
     # reasons（ok 随之变假），保证"表变了引擎行为就变"。
@@ -271,9 +284,31 @@ def auto_complete_check(root, name, state, sid, allow_violation=False):
     except policy.PolicyError as exc:
         if not reasons:
             reasons.append(str(exc))
+    # 带违例送审后的口径：授权已随送审落在行上（红线动作），完成/复核不再
+    # 建议 --allow-violation；闸门仍按无授权重跑（保守放行不扩大：违例没修
+    # 就不能完成/放行），提示改为修复并重新收集通过证据。readiness 与
+    # confirm 都经本函数，提示天然一致；tick 相位③按同一授权重跑闸门的
+    # 自动归属停点（allow_violation=True 透传）不受影响。
+    if bool(row.get("allow_violation")) and not allow_violation:
+        reasons = [_violation_reason(reason) for reason in reasons]
     return {"ok": not reasons, "waiting_milestone": ms is not None,
             "milestone": (ms or {}).get("id", ""), "reasons": reasons,
             "review": review_ref}
+
+
+_VIOLATION_GUIDANCE = ("已按裁决带违例送审：完成/放行前须修复违例并重新收集通过证据"
+                       "（重跑通过后闸门即过），不得再次带违例送审")
+
+
+def _violation_reason(reason):
+    """把"加 --allow-violation"的闸门提示改写为"修复/重新收集证据"的提示。
+
+    闸门文案由 framework/gates/run.py 生成，这里只认 "--allow-violation" 特征串：
+    保留首段（哪条闸门未过），后半换成红线口径；无关原因原样返回。
+    """
+    if "--allow-violation" not in reason:
+        return reason
+    return "%s；%s" % (reason.split("；")[0], _VIOLATION_GUIDANCE)
 
 
 def _dependent_closure(sid):
@@ -335,7 +370,8 @@ def _clear_confirmation(row):
     留着会让 `state.json` 与 `*_status.md` 看着像"这一版已经确认过"。
     历史仍在 `state.json` 的 git 记录里。
     """
-    for key in ("done_at", "confirmed_at", "confirm_quote", "fingerprint"):
+    for key in ("done_at", "confirmed_at", "confirm_quote", "fingerprint",
+                "evidence_digest"):
         row[key] = ""
     # 带违例送审的授权只对这一版有效：退回后要重新送审、重新授权。
     row["allow_violation"] = False
@@ -353,44 +389,6 @@ def _cascade_decision(state, target, did, model):
         state["position"]["where"] = "停点 %d %s（%s，上游裁决 %s 变更）" % (first, name, RUNNING, did)
         _refresh_position(state, model)
     return cascaded
-
-
-def _pending_digest(root, name, stop):
-    """送审基线。签核产物本身随确认原话变化，用输入摘要当基线。"""
-    if str(stop.get("product") or "").startswith(SIGNOFF_FOLDER + "/"):
-        return "inputs:" + inputs_digest(root, name)
-    return _product_digest(root, name, stop)
-
-
-def stale_stops(root, name, state, skip=None):
-    """已完成、但产物在完成后有改动的停点号；不一致即阻断推进。
-
-    对称回滚（2026-10-18 开发者裁决）：凡已完成且行上指纹与当前产物不一致的停点
-    全部列出——同一批产物被相邻停点共同覆盖（行 5/6 共用 spec_doc/，行 4 的子系统
-    规格书在其下）时，只退"负责送审的那个停点"会让被豁免一侧的指纹永久陈旧，毒化
-    里程碑复核。行 8 顶层文件在行 7 目录之下的子路径豁免由 _product_digest 的
-    后继产物摘要排除承担，不在本函数重复。改动落在行 5/6 完成之后的行为是
-    5、6 一起退回重推；落在行 4 完成之后则是 4、5、6 一起退回。
-    """
-    model = load()
-    stale = []
-    for stop in model["stops"]:
-        sid = stop["id"]
-        row = stop_row(state, sid)
-        if sid == skip or row["state"] != DONE or not row.get("fingerprint"):
-            continue
-        if _product_digest(root, name, stop) == row["fingerprint"]:
-            continue
-        stale.append(sid)
-    return stale
-
-
-def stale_message(name, sids):
-    first = min(sids)
-    return ("停点 %s 的产物在完成后有改动，先退回停点 %d 重新送审"
-            "（其依赖闭包下游已启动的行会按依赖级联退回）："
-            "python3 script/framework.py advance %s --stop %d --to 进行中") % (
-        "、".join(str(sid) for sid in sids), first, name, first)
 
 
 TICK_MAX_ROUNDS = 12
@@ -423,8 +421,8 @@ def _tick_auto_complete(root, name):
     """tick 的写半步：一个事务里循环四相位，直到某一轮没有任何动作为止。
 
     四相位按轮执行（上限 TICK_MAX_ROUNDS 轮）：
-    ① 指纹失效退回：最早一个"已完成但产物已变"的停点退回进行中，并按依赖级联，记事件
-       "指纹失效退回"（每轮最多退一个，级联已覆盖下游）；
+    ① 指纹/证据失效退回：最早一个"已完成但产物已变（或采信证据失效）"的停点退回
+       进行中，并按依赖级联，记事件"指纹失效退回"（每轮最多退一个，级联已覆盖下游）；
     ② 自动启动：依赖定稿、未被里程碑阻塞、无未关闭阻断的未开始停点置进行中，记"自动启动"；
     ③ 完成/送审：进行中（或已送审）且判据齐备的停点——自动归属的直接完成（记"自动完成"），
        里程碑归属的置送审态（显示"待里程碑"，记"自动送审"）；
@@ -447,10 +445,11 @@ def _tick_auto_complete(root, name):
             rounds += 1
             moved = False
 
-            # ① 指纹失效退回。
-            stale = stale_stops(root, name, state)
+            # ① 指纹/证据失效退回：产物指纹不一致，或采信运行证据（SDC、日志等）被改。
+            stale = stale_reasons(root, name, state)
             if stale:
                 sid = min(stale)
+                reason = stale[sid]
                 row = stop_row(state, sid)
                 _clear_confirmation(row)
                 row["state"] = RUNNING
@@ -458,8 +457,9 @@ def _tick_auto_complete(root, name):
                 cascaded = _cascade(state, sid, "停点 %d 指纹失效" % sid)
                 deferred.update(int(x) for x in cascaded)
                 record_event(state, "指纹失效退回", obj="停点 %d" % sid,
-                             evidence="产物与完成时指纹不一致，退回重做；级联退回 %s"
-                                      % ("、".join(str(x) for x in cascaded) or "无"))
+                             evidence="%s，退回重做；级联退回 %s"
+                                      % (reason,
+                                         "、".join(str(x) for x in cascaded) or "无"))
                 actions["retreated"].append(sid)
                 moved = True
 
@@ -515,16 +515,15 @@ def _tick_auto_complete(root, name):
                         moved = True
                     continue
                 if row["state"] == PENDING:
-                    pending = row.get("pending_digest") or ""
-                    if pending and _pending_digest(root, name, stop) != pending:
-                        key = (sid, "送审后产物已改动，先退回进行中重做")
+                    if _pending_changed(root, name, state, stop):
+                        key = (sid, "送审后产物已改动（含采信证据），先退回进行中重做")
                         if key not in refused_seen:
                             refused_seen.add(key)
                             actions["refused"].append(key)
                         continue
                 else:
                     # 进行中的停点以完成时的判据为准，旧的送审基线作废。
-                    row["pending_digest"] = _pending_digest(root, name, stop)
+                    row["pending_digest"] = _pending_digest(root, name, stop, state)
                 _finish_stop(root, name, state, sid)
                 row["state"] = DONE
                 record_event(state, "自动完成", obj="停点 %d" % sid,

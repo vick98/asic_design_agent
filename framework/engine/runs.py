@@ -253,6 +253,40 @@ def _coverage_basis(state, scope):
     return fallback
 
 
+def evidence_run(state, cap):
+    """闸门与签核渲染共享的证据选择：该能力采信哪条运行记录（单一事实源）。
+
+    sim 只认 scenario=sys 的记录——pubip 变体回归不得顶掉行 10 的 sys 全量
+    回归，也不得成为签核渲染的"全量回归"；闸门（gates/run.py 的 _latest）与
+    签核（signoff.py 的 _latest_run）都从这里取，口径只写这一处。其余能力取
+    最近一条。
+    """
+    for run in reversed(state.get("runs") or []):
+        if run.get("capability") != cap:
+            continue
+        if cap == "sim" and (run.get("scope") or {}).get("scenario", "sys") != "sys":
+            continue
+        return run
+    return None
+
+
+def run_named_artifact(run, key):
+    """运行记录 checks 里声明的产物名对应的工件相对路径；没声明或清单里没有对应实物返回空串。
+
+    综合驱动在 checks 里声明本次写出的文件名（synth_products），这里把它对回
+    产物清单（artifacts）里的实物路径——行 11 的综合→STA 配套校验与 run sta
+    的默认网表解析都以此为据，不按字母序猜。
+    """
+    name = str(((run or {}).get("checks") or {}).get(key) or "")
+    if not name:
+        return ""
+    for art in run.get("artifacts") or []:
+        text = str(art)
+        if text == name or text.endswith("/" + name):
+            return text
+    return ""
+
+
 def record_run(root, name, result):
     if result.get("status") == "dry_run":
         raise EngineError("dry-run 不记入运行记录")

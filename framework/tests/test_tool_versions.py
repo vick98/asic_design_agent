@@ -176,6 +176,12 @@ class ExpectVersionTests(RepoTest):
         self._declare("synth", "V-2024")
         sdc = os.path.join(self.root, self.name, "dc", "timed.sdc")
         _write(sdc, "create_clock -period 0.2 [get_ports clk]\n")
+        # 综合记录要绑定声明产物的实物（行 11 配套校验的口径）：
+        # 声明了 demo_top_syn.v/.sdc 却没有实物会直接判 error，这里把产物备好
+        # （timed.sdc 是综合输入，不是驱动声明的产物名）。
+        _write(os.path.join(self.root, self.name, "dc", "demo_top_syn.v"), "// netlist\n")
+        _write(os.path.join(self.root, self.name, "dc", "demo_top_syn.sdc"),
+               "create_clock -period 0.2 [get_ports clk]\n")
         result = self._run(SYNTH_LOG, "synth",
                            {"sys": self.name, "sdc": sdc, "top": "demo_top"})
         self.assertEqual(result["status"], "pass", result)

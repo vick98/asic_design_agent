@@ -94,6 +94,22 @@ from framework.engine.reviews import (
     module_state,
     _clear_module_override,
 )
+from framework.engine.evidence import (
+    _EVIDENCE_GATE_CAPS,
+    _stop_evidence_caps,
+    _stop_evidence_runs,
+    _log_file_digest,
+    _run_evidence_note,
+    _evidence_digest,
+    _evidence_stale_notes,
+    _PENDING_EV_MARK,
+    _pending_digest,
+    _pending_changed,
+    stale_stops,
+    stale_reasons,
+    stale_message,
+    stale_status_message,
+)
 from framework.engine.stops import (
     ADVANCE_NARROWED,
     _previous_done,
@@ -107,9 +123,6 @@ from framework.engine.stops import (
     _cascade,
     _clear_confirmation,
     _cascade_decision,
-    _pending_digest,
-    stale_stops,
-    stale_message,
     TICK_MAX_ROUNDS,
     recover_cascaded,
     _tick_auto_complete,

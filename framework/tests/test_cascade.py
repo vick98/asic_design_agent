@@ -8,9 +8,12 @@
   一致）、闸门重跑通过、审查记录仍对得上当前产物，tick 自动恢复为完成并记
   "复核恢复"事件，不需要开发者重新确认；产物改过或判据不齐的保持进行中，
   由 tick 清单说明原因。里程碑覆盖完成的停点（行 6/11/12）不自动恢复。
-- 复核恢复的节拍：级联（由 tick 指纹失效相位触发时）之后的第一次 tick
-  只退回/级联、不恢复被新级联的下游，第二次 tick 才恢复指纹未变者——
-  同一次 tick 里新级联出来的行不在本次恢复。
+- 复核恢复与自动完成都不得越过未定稿的传递依赖：上游还在重做时不恢复/完成
+  （"行 11 已送审可解锁行 12"例外保留）——上游重新定稿后的下一次 tick 才轮到
+  下游，旧节拍里"第二次 tick 就恢复"的期望已按此收紧。
+- 指纹/证据失效：完成态停点除了产物指纹，还采信闸门用到的运行记录
+  （行 7 的 lint、行 10 的 sim/coverage、行 11 的 synth/sta）——已登记输入
+  （SDC/网表）或输出日志在完成后被改，同样触发退回并级联。
 - 推进口径：夹具一律"补判据（lint/审查记录）→ 跑 tick"，由 tick 自动
   启动、送审与完成；advance 只用于从完成退回（主动重做）触发级联。
 - 行 7 由模块证据判定：停点指纹是逐模块摘要的聚合；某个模块改动只让
@@ -222,6 +225,43 @@ class CascadeRecoverTests(RepoTest):
         self.assertEqual(row5.get("cascaded_at", ""), "")
         self.assertEqual(row5.get("cascaded_fingerprint", ""), "")
 
+    def test_auto_complete_waits_for_unsettled_upstream(self):
+        # 第 3 项：自动完成不得越过未定稿的传递依赖——上游还在重做时，下游判据
+        # 再齐也不完成；上游重新定稿后由 tick 照常完成。行 8 用"翻回进行中并
+        # 摘掉审查记录"构造未定稿上游（不用 advance：级联会把下游的指纹基线
+        # 一并清掉，淹没本用例要隔离的判据；也不改产物——rtl 下的改动会把
+        # 行 7 的 lint 证据一并弄失效，同样淹没判据）。
+        name = "unsettled"
+        init_sys(self.root, name)
+        plant_sample(self.root, name)
+        _walk(self.root, name, 9)
+        state = load_state(self.root, name)
+        row8 = stop_row(state, 8)
+        row8["state"] = RUNNING
+        row8["reviews"] = []
+        state["modules"]["8"] = []       # 行 8 的 rtl_review 记在模块段，一并摘掉
+        for key in ("done_at", "confirmed_at", "confirm_quote", "fingerprint"):
+            row8[key] = ""
+        row9 = stop_row(state, 9)
+        row9["state"] = RUNNING          # 行 9 保留审查记录：判据齐备，只欠上游定稿
+        for key in ("done_at", "confirmed_at", "confirm_quote", "fingerprint"):
+            row9[key] = ""
+        save(self.root, name, state)
+        text = tick_report(self.root, name)
+        state = load_state(self.root, name)
+        self.assertEqual(stop_row(state, 8)["state"], RUNNING,
+                         "行 8 缺审查记录，保持进行中")
+        self.assertEqual(stop_row(state, 9)["state"], RUNNING,
+                         "上游行 8 未定稿，行 9 不自动完成")
+        self.assertIn("上游停点 8 未定稿", text)
+        # 行 8 重新定稿（补顶层审查）后，行 9 照常自动完成。
+        review(self.root, name, 8)
+        text = tick_report(self.root, name)
+        state = load_state(self.root, name)
+        self.assertEqual(stop_row(state, 8)["state"], DONE)
+        self.assertEqual(stop_row(state, 9)["state"], DONE)
+        self.assertIn("自动完成停点 8、9", text)
+
     def test_row10_module_fix_only_relints_module_and_recovers_8_9(self):
         # 行 10 调试中修改一个模块（L0）→ 只有该模块重新 lint 与审查，
         # 行 8、9 自动复核恢复，开发者零打断（全程没有终端交互：本用例不装 fake_terminal）。
@@ -238,10 +278,11 @@ class CascadeRecoverTests(RepoTest):
         _append(self.root, name, os.path.join("rtl", "alu.sv"),
                 "// L0 修正：位拼接写法调整。\n")
         item_end(self.root, name, mid, "L0")
-        # 行 7 指纹随被改模块的摘要变化（提示退回），但模块级失效只标 alu，
-        # 不让整行的模块证据失效。
+        # 行 7 指纹随被改模块的摘要变化（提示退回）；行 10 的产物 work/ 未变，
+        # 但它采信的 sim/coverage 运行记录输入（rtl）已变——证据失效同样入列。
+        # 模块级失效只标 alu，不让整行的模块证据失效。
         state = load_state(self.root, name)
-        self.assertEqual(stale_stops(self.root, name, state), [7])
+        self.assertEqual(stale_stops(self.root, name, state), [7, 10])
         self.assertEqual(stale_module_count(state, sys_dir(self.root, name)), 1)
         notes = {m["name"]: module_stale_note(state, sys_dir(self.root, name), "7", m)
                  for m in state["modules"]["7"]}
@@ -261,11 +302,23 @@ class CascadeRecoverTests(RepoTest):
             self.assertEqual(row["cascaded_fingerprint"], fps[sid])
             self.assertEqual(_product_digest(self.root, name, load()["by_id"][sid]),
                              fps[sid], "行 %d 的产物指纹未变" % sid)
-        # 第二次 tick：行 8、9 产物未变、闸门重跑通过、审查记录对版 → 自动复核恢复；
-        # 行 10 的仿真输入已变（rtl 改了），保持进行中并说明原因。
+        # 第二次 tick：行 8、9 产物未变、闸门与审查都对版，但传递依赖行 7 还没
+        # 重新定稿——复核恢复不得越过未定稿的上游，三行都保持进行中并说明原因。
         text = tick_report(self.root, name)
-        self.assertIn("复核恢复停点 8、9", text)
+        self.assertNotIn("复核恢复停点", text)
         self.assertIn("复核判据未满足", text)
+        self.assertIn("上游停点 7 未定稿", text)
+        state = load_state(self.root, name)
+        for sid in (8, 9, 10):
+            self.assertEqual(stop_row(state, sid)["state"], RUNNING)
+        # 行 7 重新定稿（只有被改的模块重新 lint 与审查，不要求任何行级重审）：
+        # 同一次 tick 里行 7 自动完成，随后行 8、9 逐轮复核恢复；行 10 的仿真
+        # 输入已变（rtl 改了），保持进行中并说明原因。
+        _lint(self.root, name, ["alu"])
+        review(self.root, name, 7, module="alu")
+        text = tick_report(self.root, name)
+        self.assertIn("自动完成停点 7", text)
+        self.assertIn("复核恢复停点 8、9", text)
         state = load_state(self.root, name)
         for sid in (8, 9):
             row = stop_row(state, sid)
@@ -279,11 +332,6 @@ class CascadeRecoverTests(RepoTest):
             self.assertIn("指纹未变", e["evidence"])
             self.assertIn("闸门重跑通过", e["evidence"])
             self.assertIn("对得上当前产物", e["evidence"])
-        # 只有被改的模块重新 lint 与审查，行 7 即可由 tick 自动完成——不要求任何行级重审。
-        _lint(self.root, name, ["alu"])
-        review(self.root, name, 7, module="alu")
-        text = tick_report(self.root, name)
-        self.assertIn("自动完成停点 7", text)
         state = load_state(self.root, name)
         self.assertEqual(stop_row(state, 7)["state"], DONE)
         self.assertEqual(stop_row(state, 8)["state"], DONE, "行 8 不应被打扰")
@@ -308,12 +356,24 @@ class CascadeRecoverTests(RepoTest):
         self.assertIn("指纹失效退回停点 1", text)
         self.assertNotIn("复核恢复停点", text)
         self.assertEqual(stop_row(state, 1)["state"], RUNNING, "行 1 指纹失效退回")
+        # 第二次 tick：行 3 产物未变，但传递依赖行 2 还在重做——复核恢复不得
+        # 越过未定稿的上游，保持进行中并说明原因。
         text = tick_report(self.root, name)
         state = load_state(self.root, name)
-        self.assertEqual(stop_row(state, 3)["state"], DONE, "产物未变的行 3 复核恢复")
+        self.assertEqual(stop_row(state, 3)["state"], RUNNING,
+                         "上游行 2 未定稿，行 3 不复核恢复")
         self.assertEqual(stop_row(state, 2)["state"], RUNNING, "产物改过的行 2 不恢复")
         self.assertEqual(stop_row(state, 1)["state"], RUNNING, "产物改过的行 1 不恢复")
         self.assertIn("产物已改动", text)
+        self.assertIn("上游停点 1、2 未定稿", text)
+        # 行 1、2 重新定稿（产物已改，补审查记录重推完成）后：行 1、2 自动完成，
+        # 产物未变的行 3 随轮复核恢复。
+        review(self.root, name, 1)
+        review(self.root, name, 2)
+        text = tick_report(self.root, name)
+        state = load_state(self.root, name)
+        for sid in (1, 2, 3):
+            self.assertEqual(stop_row(state, sid)["state"], DONE)
         events = [e for e in _events(self.root, name) if e["action"] == "复核恢复"]
         self.assertEqual([e["object"] for e in events], ["停点 3"])
 

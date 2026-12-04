@@ -209,6 +209,35 @@ def _milestone_done_stops():
     return {int(x) for x in act.get("stops") or []}
 
 
+def _unsettled_upstream(state, sid):
+    """完成/复核恢复/送审前的传递依赖检查：上游闭包里未定稿的停点号（升序）。
+
+    "定稿"与 _previous_done 同口径：已完成，或该停点由里程碑完成且已送审——
+    "行 11 已送审可解锁行 12"的例外（行 12 只能由 M3 收口，必须允许它站在
+    已送审的行 11 上）。auto_complete_check 与复核恢复共用这条检查：完成态
+    必须建立在定稿的传递依赖之上，不得越过还在重做的上游；启动检查
+    （_previous_done）只看直接依赖，是因为任何上游退回都会按依赖闭包把已
+    启动的下游一并级联退回，传递性由此保证——这里再显式核一遍，堵住手工
+    翻状态与复核恢复绕过级联的口子。
+    """
+    milestone_done = _milestone_done_stops()
+    seen, pending_list, unsettled = set(), [int(sid)], []
+    while pending_list:
+        for dep in flow_depends_on(pending_list.pop()) or []:
+            dep = int(dep)
+            if dep in seen:
+                continue
+            seen.add(dep)
+            pending_list.append(dep)
+            row = stop_row(state, dep)
+            if row["state"] == DONE:
+                continue
+            if row["state"] == PENDING and dep in milestone_done:
+                continue
+            unsettled.append(dep)
+    return sorted(unsettled)
+
+
 def _terminal_milestone(mid):
     """里程碑 mid 是否要终端照抄：读 milestones: 表的 terminal 字段（不硬编码 M3）。"""
     m = flow_milestone(mid)
@@ -238,8 +267,11 @@ def milestone_valid(root, name, state, mid):
              "needs_review": False, "changed": [], "details": [], "record": {}}
     if m is None or not record:
         return blank
+    from framework.engine.evidence import _evidence_stale_notes
     recorded = record.get("fingerprints") or {}
     changed, details = [], []
+    # changed 可能被同一停点的指纹与证据两条说明各记一次，返回前按停点号去重。
+
     for sid in [int(x) for x in m.get("covers") or []]:
         stop = load()["by_id"].get(sid)
         row = stop_row(state, sid)
@@ -261,9 +293,16 @@ def milestone_valid(root, name, state, mid):
         if current != baseline:
             changed.append(sid)
             details.append("%s：产物指纹 %s → %s" % (label, baseline, current))
+        # 采信证据也要仍然作数：闸门采信的运行记录（行 7/10/11 的 lint/sim/coverage/
+        # synth/sta）其输入或输出日志在确认后被改，覆盖停点的完成态/送审态同样失效，
+        # 里程碑派生"需复核"——签核不能建立在已被改动的证据之上。
+        notes = _evidence_stale_notes(root, name, state, stop, row)
+        if notes:
+            changed.append(sid)
+            details.append("%s：采信的运行证据失效（%s）" % (label, "；".join(notes)))
     return {"status": "需复核" if changed else "有效", "confirmed": True,
             "valid": not changed, "needs_review": bool(changed),
-            "changed": changed, "details": details, "record": record}
+            "changed": sorted(set(changed)), "details": details, "record": record}
 
 
 def _milestone_blocking(root, name, state, sid):

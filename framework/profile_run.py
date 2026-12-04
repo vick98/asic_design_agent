@@ -640,9 +640,14 @@ def run_other(capability, req):
         return _result(capability, "error", "综合没有 SDC", profile)
     if capability == "synth" and _sdc_has_clock(_resolve(local_root, sdc)) is False:
         return _result(capability, "error", "综合用的 SDC 没有 create_clock", profile)
-    netlist = req.get("netlist") or _synth_netlist(sys_name)
+    netlist = req.get("netlist") or ""
+    netlist_src = ""
     if capability == "sta" and not netlist:
-        return _result(capability, "error", "时序没有网表", profile)
+        # 默认网表取最近一次综合声明的产物，并记下来源综合记录号——STA 记录
+        # 凭它绑定"本次综合产出的网表内容"，不是只绑路径（同名覆盖后路径不变）。
+        netlist_src, netlist = _synth_product_ref(sys_name, "netlist", ".v")
+        if not netlist:
+            return _result(capability, "error", "时序没有网表", profile)
     gold = ""
     if capability == "lec":
         # 候选 = rtl/<模块>.sv|.v；黄金参考由 --gold 给出（相对仓库根）。
@@ -741,8 +746,30 @@ def run_other(capability, req):
     if capability == "synth" and hasattr(drv, "synth_products"):
         # 本次综合写出的网表与 SDC 文件名：run sta 按名字取，不按字母序猜。
         checks.update(drv.synth_products(sys_name, req.get("top") or ""))
+        # 产物实物绑定：声明的文件名对回本地实物，内容摘要落进记录（checks.
+        # netlist_digest）——行 11 闸门拿它校验 STA 的输入配套；同名覆盖后
+        # 路径不变，只有内容摘要能咬住"这份网表是这次综合产出的"。
+        for key in ("netlist", "sdc"):
+            name = str(checks.get(key) or "")
+            if not name:
+                continue
+            path = _declared_product(local_root, name, products)
+            if path:
+                from framework.engine.runtime import _file_digest
+                checks[key + "_digest"] = _file_digest(path)
+            else:
+                checks[key + "_missing"] = 1
     sys_root = os.path.join(local_root, sys_name) if sys_name else ""
     status = judge(capability, checks, profile, sys_root=sys_root, state=_load_state(sys_name))
+    summary = _conclusion(capability, status)
+    if capability == "synth" and (checks.get("netlist_missing") or checks.get("sdc_missing")):
+        # 声明了产物名却找不到实物（回拉失败或驱动声明与实物不符）：这份"综合
+        # 结果"没有实物证据，不能静默当 pass 进签核链。
+        missing = "、".join(str(checks.get(key)) for key in ("netlist", "sdc")
+                            if checks.get(key + "_missing"))
+        status = "error"
+        summary = ("综合声明产出 %s，但本地没有对应实物（回拉失败或驱动声明与实物不符），"
+                   "不能作为行 11 证据" % missing)
     artifacts = sorted(set(products) | set(log_rel))
     notes = []
     if checks.get("cov_unwaived"):
@@ -750,11 +777,21 @@ def run_other(capability, req):
     version_note = _version_note(profile, capability, checks)
     if version_note:
         notes.append(version_note)
-    result = _result(capability, status, _conclusion(capability, status), profile,
+    result = _result(capability, status, summary, profile,
                      checks, artifacts, scope, sdc_paths)
     _attach_output(result, log, log_rel)
     result["lock"] = lock
     result["inputs_digest_pre"] = pre
+    if capability == "sta":
+        # STA 消费的那份网表：内容摘要与来源综合记录号进 scope，行 11 闸门
+        # 据此校验"STA 跑在采信综合的产出上"；显式 --netlist 没有 src（外部
+        # 网表可留作调试，但到不了行 11 证据）。
+        path = _resolve(local_root, netlist)
+        if netlist and os.path.isfile(path):
+            from framework.engine.runtime import _file_digest
+            scope["netlist_digest"] = _file_digest(path)
+        if netlist_src:
+            scope["netlist_src"] = netlist_src
     if capability == "lint":
         result["module_digests_pre"] = pre_modules
     if notes:
@@ -797,21 +834,43 @@ def _latest_synth_run(sys_name):
     return None
 
 
-def _synth_product(sys_name, key, suffix):
-    """按上一轮综合记下的文件名取网表 / SDC。
+def _synth_product_ref(sys_name, key, suffix):
+    """（采信的综合记录号，产物相对路径）。
 
-    不带 --netlist 时原是在最近一次综合的全部产物里按字母序取第一个 `.v`，
-    `dc/` 里有别的顶层留下的网表时就会取错。综合驱动在 checks 里报了本次
-    写出的文件名，这里按名字取；老记录没有名字时退回按后缀取。
+    优先按最近一次综合记录 checks 里声明的文件名对回产物清单里的实物
+    （engine.runs.run_named_artifact）；老记录没有声明时退回按后缀取。记录号
+    随默认网表写进 STA 记录的 scope（netlist_src），行 11 闸门据此校验配套。
     """
+    from framework.engine.runs import run_named_artifact
     run = _latest_synth_run(sys_name)
-    name = ((run or {}).get("checks") or {}).get(key) or ""
-    if name:
-        for art in run.get("artifacts") or []:
-            text = str(art)
-            if text == name or text.endswith("/" + name):
-                return text
-    return _artifact_ending(sys_name, suffix)
+    text = run_named_artifact(run, key)
+    if not text:
+        text = _artifact_ending(sys_name, suffix)
+    return ((run or {}).get("id") or ""), text
+
+
+def _synth_product(sys_name, key, suffix):
+    return _synth_product_ref(sys_name, key, suffix)[1]
+
+
+def _declared_product(local_root, name, products):
+    """综合声明产物名对应的本地实物路径；找不到返回空串。
+
+    只信本次 transport 回拉的产物清单（products），不盲目查 dc 目录——目录里
+    留着上一轮同名旧文件时，兜底查找会把旧实物绑成这次运行的产品。声明了却
+    不在清单里，由调用方把这次综合判成 error。
+
+    残余风险：products 本身是对 <sys>/dc/ 的整目录遍历，回拉整体失败
+    （pull_line 的 || true）而目录里恰好留有上一轮同名文件时，绑到的仍是
+    旧实物；要彻底排除需 driver 按次报产物清单，属剖面契约改动，不在这里扩。
+    """
+    for rel in products or []:
+        text = str(rel)
+        if text == name or text.endswith("/" + name):
+            path = os.path.join(local_root, text)
+            if os.path.isfile(path):
+                return path
+    return ""
 
 
 def _synth_netlist(sys_name):

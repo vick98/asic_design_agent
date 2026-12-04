@@ -34,12 +34,15 @@ from framework.engine.runtime import (
     deferred_still_blocks as _deferred_still_blocks,
     milestone_valid,
 )
+from framework.engine.evidence import (
+    _pending_changed,
+    stale_status_message,
+    stale_stops,
+)
 from framework.engine.stops import (
     _previous_done,
     _tick_auto_complete,
     auto_complete_check,
-    stale_message,
-    stale_stops,
 )
 
 
@@ -100,8 +103,7 @@ def _tick_data_lists(root, name, state):
     todo, human = [], []
     blocked_by_ms = {}
     tick_cmd = _tick_command(name)
-    # 运行记录里的工具版本与剖面 expect_versions 不一致：智能体的活（核对/重跑），
-    # 归 todo——不进"需要开发者"；只看运行记录的 note，不回读原始日志。
+    # 工具版本与剖面 expect_versions 不一致是智能体的活（核对/重跑），归 todo。
     for run in state.get("runs") or []:
         note = str(run.get("note") or "")
         if "工具版本" in note and "不一致" in note:
@@ -362,13 +364,10 @@ def _tick_lists(root, name, state):
 def tick_data(root, name):
     """tick 的机器可读结果：先在事务里把四相位推进到不动点，再读回两张清单结构。
 
-    返回：
-      sys        子系统名
-      rounds     本次 tick 实际执行的相位数（轮数）
-      actions    {done, started, sent, recovered, retreated}：各相位动作的停点号
-      refused    [{stop, reason}]：送审后产物已改动、暂不能完成的停点
-      todo/human 两张清单的结构项（字段见 _todo_item / _human_item，每项带 command）
-    文本版 `tick_report` 只对这份结构做渲染。
+    返回：sys（子系统名）、rounds（相位轮数）、actions（{done, started, sent,
+    recovered, retreated}：各相位动作的停点号）、refused（[{stop, reason}]：送审后
+    产物已改动、暂不能完成的停点）、todo/human 两张清单的结构项（字段见
+    _todo_item / _human_item，每项带 command）。文本版 `tick_report` 只做渲染。
     """
     result = _tick_auto_complete(root, name)
     state = state_read(root, name)
@@ -466,12 +465,12 @@ def _status_current_notes(root, name, state, stop, row, shown):
 def status_data(root, name):
     """status 的机器可读结构（纯只读）：当前位置、告警、小结与两张清单。
 
-    字段：sys / where / next / updated / rule_version / fingerprint；
-    done（十二条停点是否全部完成）；current（None 或当前停点结构，含 stop、name、
-    state（显示态）、raw_state、role、product、rule、command、notes、card、rule_file）；
-    stale（None 或 {stops, message}）；cascaded、stale_modules、blocking、waivers；
-    summaries（最近 5 条，{time, text}）；todo / human（两张清单的结构项，见
-    _todo_item / _human_item）。文本版 `status_report` 只对这份结构做渲染。
+    字段：sys / where / next / updated / rule_version / fingerprint；done（十二条
+    停点是否全部完成）；current（None 或当前停点结构，含 stop、name、state（显示态）、
+    raw_state、role、product、rule、command、notes、card、rule_file）；stale（None 或
+    {stops, message}）；cascaded、stale_modules、blocking、waivers；summaries（最近
+    5 条，{time, text}）；todo / human（两张清单的结构项，见 _todo_item/_human_item）。
+    文本版 `status_report` 只对这份结构做渲染。
     """
     state = state_read(root, name)
     model = load()
@@ -516,7 +515,8 @@ def status_data(root, name):
         }
     stale = stale_stops(root, name, state)
     if stale:
-        data["stale"] = {"stops": list(stale), "message": stale_message(name, stale)}
+        data["stale"] = {"stops": list(stale),
+                         "message": stale_status_message(root, name, state)}
     data["cascaded"] = [
         {"stop": int(row["id"]), "remark": row["remark"]}
         for row in state["stops"] if "变更待重推" in (row.get("remark") or "")
@@ -585,14 +585,17 @@ def status_report(root, name):
 
 
 def display_state(root, name, state, sid, row):
-    """派生显示态：停点内部仍只有四个状态，"待里程碑（Mn）"只出现在
-    status/简报等显示层——该停点停在"已送审"、属于动作表 stop_done_milestone
-    的停点，且其余自动完成判据（闸门、阻断、事项、审查记录、送审摘要）都已满足，
-    只差里程碑确认。
+    """派生显示态：停点内部仍只有四个状态，"待里程碑（Mn）"只出现在 status/简报
+    等显示层——该停点停在"已送审"、属动作表 stop_done_milestone，且其余自动完成
+    判据（闸门、阻断、事项、审查记录、送审摘要）都已满足，只差里程碑确认。
     """
     if row["state"] != PENDING or int(sid) not in _milestone_done_stops():
         return row["state"]
     check = auto_complete_check(root, name, state, sid)
     if check["waiting_milestone"] and not check["reasons"]:
+        # 送审基线（产物与采信证据）被改就不显示"待里程碑"，与 readiness/M3 confirm 同口径。
+        stop = load()["by_id"][int(sid)]
+        if _pending_changed(root, name, state, stop):
+            return row["state"]
         return "待里程碑（%s）" % check["milestone"]
     return row["state"]

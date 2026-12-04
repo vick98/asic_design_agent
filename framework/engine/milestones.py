@@ -32,13 +32,15 @@ from framework.engine.runtime import (
 from framework.engine.signoff import (
     render_signoff,
 )
+from framework.engine.evidence import (
+    _pending_changed,
+    stale_stops,
+)
 from framework.engine.stops import (
     _cascade,
     _clear_confirmation,
     _finish_stop,
-    _pending_digest,
     auto_complete_check,
-    stale_stops,
 )
 
 
@@ -101,8 +103,7 @@ def _milestone_readiness(root, name, state, m):
             reasons.append("停点 %d %s（%s）" % (sid, stop["name"], row["state"]))
             continue
         check = auto_complete_check(root, name, state, sid)
-        pending = row.get("pending_digest") or ""
-        if pending and _pending_digest(root, name, stop) != pending:
+        if _pending_changed(root, name, state, stop):
             reasons.append("停点 %d 产物与送审时不一致，重跑闸门后退回重新送审" % sid)
         elif check["reasons"]:
             reasons.append("停点 %d：%s" % (sid, "；".join(check["reasons"])))
@@ -349,8 +350,7 @@ def _milestone_confirm_reasons(root, name, state, m):
         check = auto_complete_check(root, name, state, sid)
         if check["reasons"]:
             reasons.append("停点 %d 判据未满足：%s" % (sid, "；".join(check["reasons"])))
-        pending = row.get("pending_digest") or ""
-        if pending and _pending_digest(root, name, stop) != pending:
+        if _pending_changed(root, name, state, stop):
             reasons.append("停点 %d 的产物与送审时不一致：重跑闸门后退回进行中重新送审" % sid)
     return reasons
 

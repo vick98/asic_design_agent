@@ -4,7 +4,8 @@
 
 - 只用"产物已就位（夹具）→ review record → tick"从行 1 走到 M2 就绪，全程不调用 advance；
 - 已完成产物被改动后跑 tick：自动退回最早一个并按依赖级联，记"指纹失效退回"事件；
-  该 tick 内新级联的下游留到下一次 tick 复核恢复（与旧节拍一致）；
+  该 tick 内新级联的下游留到下一次 tick 复核恢复，且复核恢复不得越过未定稿的
+  传递依赖——上游重新定稿后的下一次 tick 才轮到下游；
 - `advance` 只保留"退回进行中"与"带违例送审"两种真用法，其余调用不改状态并按成功退出。
 """
 
@@ -80,11 +81,19 @@ class TickAutopilotTests(RepoTest):
         self.assertTrue(events, "缺指纹失效退回事件")
         self.assertEqual(events[-1]["object"], "停点 2")
         self.assertIn("级联退回 3", events[-1]["evidence"])
-        # 本 tick 新级联的下游留到下一次 tick：产物未变的行 3 复核恢复。
+        # 本 tick 新级联的下游留到下一次 tick：行 3 产物未变，但传递依赖行 2
+        # 还在重做——复核恢复不得越过未定稿的上游，保持进行中并说明原因。
         text = tick_report(self.root, name)
         state = self._state(name)
         self.assertEqual(stop_row(state, 2)["state"], RUNNING, "产物改过的行 2 不自动恢复")
-        self.assertEqual(stop_row(state, 3)["state"], DONE, "产物未变的行 3 复核恢复")
+        self.assertEqual(stop_row(state, 3)["state"], RUNNING, "上游行 2 未定稿，行 3 不复核恢复")
+        self.assertIn("上游停点 2 未定稿", text)
+        # 行 2 重新定稿（补审查记录）后：行 2 自动完成，产物未变的行 3 复核恢复。
+        review(self.root, name, 2)
+        text = tick_report(self.root, name)
+        state = self._state(name)
+        self.assertEqual(stop_row(state, 2)["state"], DONE)
+        self.assertEqual(stop_row(state, 3)["state"], DONE, "上游定稿后行 3 复核恢复")
         self.assertIn("复核恢复停点 3", text)
 
     def test_advance_only_keeps_retreat_and_violation_send(self):
