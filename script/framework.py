@@ -850,6 +850,17 @@ def cmd_milestone(args):
     return 0
 
 
+def cmd_setup(args):
+    """一键环境配置：检查/安装 Python 依赖，提示或尝试装 Verilator，最后 doctor 自检。
+
+    不依赖子系统、不写 state.json/events；退出码透传 doctor（--check 缺依赖则非零）。
+    """
+    from framework.setup_env import run_setup
+    return run_setup(root_of(), check=args.check,
+                     install_verilator=True if args.install_verilator else None,
+                     skip_verilator=args.skip_verilator)
+
+
 def cmd_doctor(args):
     from framework.doctor import run_doctor
     code, text = run_doctor(ssh=args.ssh)
@@ -1420,6 +1431,14 @@ def main(argv=None):
                    help="限时（分钟），缺省 30；超时自动释放，要继续写须由主持者续期")
     p.add_argument("--note", default="", help="备注（为什么授予，便于回溯）")
 
+    p = sub.add_parser("setup",
+                       help="一键环境配置：检查/安装 Python 依赖，提示或尝试安装 Verilator，再跑 doctor 自检")
+    p.add_argument("--check", action="store_true",
+                   help="只检查不安装：缺失项逐项列出并返回非零（含平台/依赖/Verilator）")
+    p.add_argument("--install-verilator", dest="install_verilator", action="store_true",
+                   help="显式要求自动安装 Verilator（默认 setup 已自动尝试；保留本开关兼容）")
+    p.add_argument("--skip-verilator", dest="skip_verilator", action="store_true",
+                   help="跳过 Verilator 自动安装尝试（缺 Verilator 时只打印指引）")
     sub.add_parser("selftest")
 
     args = parser.parse_args(argv)
@@ -1446,6 +1465,7 @@ def main(argv=None):
         "summary": cmd_summary,
         "review": cmd_review,
         "doctor": cmd_doctor,
+        "setup": cmd_setup,
         "dbg": cmd_dbg,
         "tick": cmd_tick,
         "trace": cmd_trace,

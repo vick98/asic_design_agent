@@ -105,12 +105,25 @@
 
 ### 第 0 步：准备环境（你唯一亲手做的部分）
 
-只依赖 Python 3 与 PyYAML：
+支持平台：**macOS（已实测）**、**Linux（应可，未实测）**；**Windows 原生不支持**（框架依赖 fcntl 与 bash -s，pywellen 无 Windows wheel）——请用 WSL2（Ubuntu 环境）或自行适配。
+需要 Python >= 3.9 与系统级 Verilator（本仓库以 5.048 验证）。Python 依赖：PyYAML、pywellen（>=0.25）与仓库内 `eda-mcp[wave]`（见 `requirements.txt`）；可选 pyslang / Surfer / GTKWave（不装不影响命令行调试）。
 
 ```text
 git clone https://github.com/vick98/asic_design_agent.git
 cd asic_design_agent
-python3 -m pip install -r requirements.txt
+python3 script/framework.py setup
+```
+
+`setup` 是一键入口（顶层命令，不需要子系统）：检查平台与 Python → 缺 Python 依赖时执行 `python3 -m pip install -r requirements.txt`（已满足则幂等跳过）→ Verilator 缺失时自动尝试 `brew`（macOS）/ `apt-get` 或 `dnf`（Linux），装不上给一行可复制命令 → 跑 `doctor` 自检（含 FST/VCD 冒烟），通过才算成功并打印下一步（`dbg doctor` / `run sim ... --dry-run` / `init demo`）。
+常用选项：`setup --check` 只检查不安装（缺项逐项列出、非零退出）；`setup --skip-verilator` 跳过 Verilator 自动安装；`setup --install-verilator` 显式要求自动安装（默认已尝试）。
+若系统 Python 受 PEP 668（externally-managed-environment）保护，`setup` 会自动在仓库内创建 `.venv` 装依赖并改用 `.venv/bin/python` 继续自检；之后请用 `.venv/bin/python script/framework.py ...` 运行命令。
+
+手动等价（需要自定义环境时）：
+
+```text
+python3 -m pip install -r requirements.txt   # PyYAML + pywellen + 本仓库 eda-mcp[wave]
+# Verilator 为系统级依赖：macOS `brew install verilator`；Ubuntu/Debian `sudo apt-get install verilator`（或 `sudo dnf install verilator`）
+verilator --version   # 5.048 验证
 ```
 
 可选自检（把仓库复制到临时目录，用夹具从行 1 走到行 12，不改动你的工作区）：
@@ -345,7 +358,7 @@ demo/
 
 ## 工具链与环境
 
-- **环境配置作业书：[toolchain/SETUP.md](toolchain/SETUP.md)（写给 AI agent 读）**——本仓库默认入口是开源剖面 `oss_verilator`；SETUP.md 的商业 EDA 主机章节只在确有远端商业工具链时参考，开源安装见上方 `pip install ./toolchain/eda-mcp[wave]`。
+- **环境配置作业书：[toolchain/SETUP.md](toolchain/SETUP.md)（写给 AI agent 读）**——本仓库默认入口是开源剖面 `oss_verilator`；SETUP.md 的商业 EDA 主机章节只在确有远端商业工具链时参考，开源安装见上方一键 `python3 script/framework.py setup`（手动等价 `pip install ./toolchain/eda-mcp[wave]`）。
 - 工具、主机、路径只写在 `toolchain/profiles/<剖面>/`；`toolchain/active` 一行指定当前剖面（仓库自带 `example`（占位符示例，按你的 EDA 主机与工具链改）与 `_template` 起手模板）。
 - 换机器/换工具链通常只改剖面配置与 `toolchain/active`，不用动规则与流程。
 - 波形观察面随仓库安装：`python3 -m pip install ./toolchain/eda-mcp[wave]`（或 `uv pip install ...`），之后 `dbg doctor` 自检；不再有 MCP 服务、SSH 远端安装或 `.mcp.json`。仓库内的 `toolchain/eda-mcp/` 保留其原始作者与许可信息。

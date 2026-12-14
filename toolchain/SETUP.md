@@ -5,12 +5,27 @@
 本仓库默认入口是 **`oss_verilator`**（本地 Verilator + FST/VCD 观察面）。
 只安装公开依赖即可完成仿真与调试；不需要 SSH、Verdi、FSDB、MCP 或 Xvfb。
 
-## 第 1 步：安装依赖
+## 第 1 步：安装依赖（一键 setup）
+
+支持平台：**macOS（已实测）**、**Linux（应可，公开依赖齐全，未实测）**；**Windows 原生不支持**（框架用 fcntl 与 bash -s，pywellen 无 Windows wheel）——请用 WSL2（Ubuntu 环境）或自行适配。
 
 ```bash
-python3 -m pip install ./toolchain/eda-mcp[wave]   # eda_mcp + pywellen
-verilator --version                                 # 需在 PATH 上
+python3 script/framework.py setup                    # 一键：平台/Python 检查 → 缺依赖 pip install -r requirements.txt → Verilator 缺失自动尝试 brew/apt-get/dnf → doctor 自检（通过才成功，并打印下一步）
+python3 script/framework.py setup --check            # 只检查不安装：缺失项逐项列出并返回非零（含平台项）
+python3 script/framework.py setup --skip-verilator   # 跳过 Verilator 自动安装（只打印指引）
 ```
+
+手动等价（需要自定义环境时）：
+
+```bash
+python3 -m pip install -r requirements.txt          # PyYAML + pywellen（>=0.25）+ 本仓库 eda-mcp[wave]
+verilator --version                                  # 需在 PATH 上（macOS `brew install verilator`；Ubuntu/Debian `sudo apt-get install verilator` 或 `sudo dnf install verilator`）
+```
+
+- `setup` 成功后会打印下一步（`dbg doctor` / `run sim ... --dry-run` / `init demo`）；`doctor` 非 0 则 setup 退出码非 0。
+- 若系统 Python 受 PEP 668（externally-managed-environment）保护，pip 会失败：`setup` 自动创建仓库内 `.venv` 装依赖并用 `.venv/bin/python` 继续自检；之后请用 `.venv/bin/python script/framework.py ...`（或先 `source .venv/bin/activate`）。手工兜底：`python3 -m venv .venv && . .venv/bin/activate && python -m pip install -r requirements.txt`，或 `uv venv && uv pip install -r requirements.txt`。
+- Windows 原生：`setup` 明确报不支持并提示「请用 WSL2」，不尝试在 Windows 上 pip 安装 pywellen，也不尝试用 brew/apt 装 Verilator。
+- Verilator 自动安装：macOS 用 `brew install verilator`；Linux 用 `apt-get`（缺则 `dnf`）`install -y verilator`，需要 sudo 时先 `sudo -n` 探测，无权限则给出一行可复制的手动命令并非零退出。
 
 离线环境可用 `--target work/deps` 安装并把 `work/deps` 加到 `PYTHONPATH`；
 这只是开发/离线手段，正式环境仍按上一行安装。
