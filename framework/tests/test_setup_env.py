@@ -519,6 +519,37 @@ class SetupFeedbackTests(SetupBase):
         self.assertIn("uv 创建仓库内 .venv", out)
         doctor_mock.assert_not_called()
 
+
+    def test_darwin_py39_goes_straight_to_uv_without_pip(self):
+        venv_python = os.path.join(self.root, ".venv", "bin", "python")
+        uv = "/home/u/.local/bin/uv"
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            if cmd == [uv, "venv", "--python", "3.12", os.path.join(self.root, ".venv")]:
+                os.makedirs(os.path.dirname(venv_python), exist_ok=True)
+                with open(venv_python, "w", encoding="utf-8") as fh:
+                    fh.write("#!/bin/sh\n")
+                return _ns(0, "Created .venv", "")
+            if cmd == [uv, "pip", "install", "--python", venv_python,
+                       "-r", "requirements.txt"]:
+                return _ns(0, "Installed", "")
+            if cmd[0] == venv_python and cmd[1] == os.path.join(
+                    self.root, "script", "framework.py"):
+                return _ns(0, "VENV SETUP OK", "")
+            raise AssertionError(cmd)
+
+        code, out, _run_mock, _doctor = self.run_setup(
+            versions={"PyYAML": "6.0.4"}, run=fake_run, uv=uv, python_ver=(3, 9))
+        self.assertEqual(code, 0, out)
+        self.assertFalse([c for c in calls if c[1:3] == ["-m", "pip"]],
+                         "macOS + Py<3.10 不应先走 pip（会转 sdist/Rust）")
+        self.assertIn([uv, "venv", "--python", "3.12", os.path.join(self.root, ".venv")],
+                      calls)
+        self.assertIn("直接走 uv 兜底", out)
+        self.assertIn("VENV SETUP OK", out)
+
     def test_uv_fallback_py311_does_not_force_python312(self):
         venv_python = os.path.join(self.root, ".venv", "bin", "python")
         uv = "/home/u/.local/bin/uv"

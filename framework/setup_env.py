@@ -485,6 +485,13 @@ def run_setup(root=None, check=False, install_verilator=None, skip_verilator=Fal
         elif not py_ok:
             problems.append("Python 版本过低，跳过 pip 安装")
         else:
+            if sys.platform == "darwin" and python_version() < (3, 10):
+                write("macOS + Python <3.10 没有 pywellen 的 macOS 轮子（pip 会转 sdist 并拉 Rust，"
+                      "很慢）；直接走 uv 兜底……")
+                fallback = _uv_fallback(root, write, skip_verilator=skip_verilator)
+                if fallback is not None:
+                    return fallback
+                write("uv 兜底未成功；继续尝试 pip install -r %s ……" % REQUIREMENTS)
             write("检测到缺失 Python 依赖，执行：%s -m pip install -r %s（cwd=%s）"
                   % (sys.executable, REQUIREMENTS, root))
             ok, output = install_python_deps(root)
