@@ -230,9 +230,15 @@ def doctor_items(root=None) -> List[dict]:
     pywellen_version = backend_version()
     items.append({"name": "pywellen", "status": "ok" if pywellen_version else "fail",
                   "detail": pywellen_version or "未安装（pip install pywellen）"})
-    verilator = shutil.which("verilator")
-    items.append({"name": "verilator", "status": "ok" if verilator else "fail",
-                  "detail": verilator or "不在 PATH 上"})
+    try:
+        from framework.setup_env import verilator_probe
+        probe = verilator_probe()
+        items.append({"name": "verilator", "status": "ok" if probe["ok"] else "fail",
+                      "detail": probe["detail"]})
+    except Exception as exc:
+        verilator = shutil.which("verilator")
+        items.append({"name": "verilator", "status": "ok" if verilator else "fail",
+                      "detail": verilator or ("不在 PATH 上：%s" % exc)})
     try:
         import eda_mcp.wavedrom  # noqa: F401
         wavedrom = "ok"

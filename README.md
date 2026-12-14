@@ -105,8 +105,8 @@
 
 ### 第 0 步：准备环境（你唯一亲手做的部分）
 
-支持平台：**macOS（已实测）**、**Linux（应可，未实测）**；**Windows 原生不支持**（框架依赖 fcntl 与 bash -s，pywellen 无 Windows wheel）——请用 WSL2（Ubuntu 环境）或自行适配。
-需要 Python >= 3.9 与系统级 Verilator（本仓库以 5.048 验证）。Python 依赖：PyYAML、pywellen（>=0.25）与仓库内 `eda-mcp[wave]`（见 `requirements.txt`）；可选 pyslang / Surfer / GTKWave（不装不影响命令行调试）。
+支持平台：**macOS（已实测）**、**Linux（已实测：Ubuntu 24.04，Verilator 用 conda-forge 5.054）**；**Windows 原生不支持**（框架依赖 fcntl 与 bash -s，pywellen 无 Windows wheel）——请用 WSL2（Ubuntu 环境）或自行适配。
+需要 Python >= 3.9 与系统级 Verilator **>=5.048**（5.048 验证过，5.054 亦可；Ubuntu 24.04 的 apt 自带 5.020 实测不能通过 counter 检查，sim 大量 FAIL，不要直接用 apt 版）。Python 依赖：PyYAML、pywellen（>=0.25）与仓库内 `eda-mcp[wave]`（见 `requirements.txt`）；可选 pyslang / Surfer / GTKWave（不装不影响命令行调试）。
 
 ```text
 git clone https://github.com/vick98/asic_design_agent.git
@@ -114,16 +114,17 @@ cd asic_design_agent
 python3 script/framework.py setup
 ```
 
-`setup` 是一键入口（顶层命令，不需要子系统）：检查平台与 Python → 缺 Python 依赖时执行 `python3 -m pip install -r requirements.txt`（已满足则幂等跳过）→ Verilator 缺失时自动尝试 `brew`（macOS）/ `apt-get` 或 `dnf`（Linux），装不上给一行可复制命令 → 跑 `doctor` 自检（含 FST/VCD 冒烟），通过才算成功并打印下一步（`dbg doctor` / `run sim ... --dry-run` / `init demo`）。
-常用选项：`setup --check` 只检查不安装（缺项逐项列出、非零退出）；`setup --skip-verilator` 跳过 Verilator 自动安装；`setup --install-verilator` 显式要求自动安装（默认已尝试）。
-若系统 Python 受 PEP 668（externally-managed-environment）保护，`setup` 会自动在仓库内创建 `.venv` 装依赖并改用 `.venv/bin/python` 继续自检；之后请用 `.venv/bin/python script/framework.py ...` 运行命令。
+`setup` 是一键入口（顶层命令，不需要子系统）：检查平台与 Python → 缺 Python 依赖时执行 `python3 -m pip install -r requirements.txt`（已满足则幂等跳过）→ Verilator 缺失/过老时自动尝试 `brew`（macOS）/ `apt-get` 或 `dnf`（Linux），装完检查版本是否 >=5.048，过老或装不上给明确信息与一行可复制命令/可行路径（Ubuntu 24.04 的 apt 5.020 太老：用 conda-forge 5.054 或源码编译 5.048+）→ 跑 `doctor` 自检（含 FST/VCD 冒烟），通过才算成功并打印下一步（用当前解释器路径：`dbg doctor` / `run sim ... --dry-run` / `init demo`）。
+常用选项：`setup --check` 只检查不安装（逐项列出缺什么、Verilator 版本是否合格，非零退出）；`setup --skip-verilator` 跳过 Verilator 自动安装；`setup --install-verilator` 显式要求自动安装（默认已尝试）。
+若 pip 不可用、被 PEP 668（externally-managed-environment）拒绝或构建失败（例如 macOS Python 3.9 上 pywellen 没有 cp39 wheel），`setup` 自动兜底：先在仓库内建 `.venv` 装依赖；仍失败/没有 pip 时用 uv（找不到 uv 会尝试 `curl -LsSf https://astral.sh/uv/install.sh | sh`；Python<3.10 用 `uv venv --python 3.12 .venv` → `uv pip install --python .venv/bin/python -r requirements.txt`），成功后用 `.venv/bin/python` 重入 setup。之后请用 `.venv/bin/python script/framework.py ...` 运行命令（或先 `source .venv/bin/activate`）；setup 打印的“下一步”会用当前解释器路径，不再写死 python3。
 
 手动等价（需要自定义环境时）：
 
 ```text
 python3 -m pip install -r requirements.txt   # PyYAML + pywellen + 本仓库 eda-mcp[wave]
-# Verilator 为系统级依赖：macOS `brew install verilator`；Ubuntu/Debian `sudo apt-get install verilator`（或 `sudo dnf install verilator`）
-verilator --version   # 5.048 验证
+# Verilator 为系统级依赖且须 >=5.048：macOS `brew install verilator`（版本较新）；
+# Ubuntu 24.04 的 apt 5.020 太老 → conda-forge 5.054（micromamba/conda）或源码编译 5.048+（https://verilator.org/guide/latest/install.html）
+verilator --version   # 5.048 验证（5.054 亦可）
 ```
 
 可选自检（把仓库复制到临时目录，用夹具从行 1 走到行 12，不改动你的工作区）：
