@@ -473,7 +473,7 @@ def _sim_top_file(dut, clock, reset, inputs, outputs):
         "        %s_tc_base t;" % dut,
         "        tb_test_base tb;",
         "        if (!$value$plusargs(\"TC=%s\", tc_name)) tc_name = \"tc_all\";",
-        "        if ($value$plusargs(\"SEED=%d\", seed)) $srandom(seed);",
+        "        `TB_SEED_INIT",
         "        tb = %s_tc_factory::create(tc_name);" % dut,
         "        if (!$cast(t, tb)) $fatal(1, \"TC cast fail: %s\", tc_name);",
         "        t.m_rst_if = mo_rst_if;",

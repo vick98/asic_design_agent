@@ -3,7 +3,8 @@
 """Transport 接口与本机通道（LocalTransport）的用例。
 
 本机剖面只在临时副本里造：`toolchain/profiles/local_echo/`，驱动是回显脚本，不接任何
-真工具、不联网。仓库里不新增本机剖面目录（不做本地开源工具剖面）。
+真工具、不联网。仓库里的本机剖面是 `toolchain/profiles/oss_verilator/`（P1b 起的开源
+生产入口候选）；本文件只测通道本身，不依赖该剖面与 Verilator。
 """
 
 import os
@@ -85,6 +86,20 @@ class LocalTransportTests(RepoTest):
 
     def test_sync_is_a_noop(self):
         self.assertTrue(self._transport().sync())
+
+    def test_waves_come_from_the_run_log_for_local_runs(self):
+        """§6.4：本机通道不再恒空，从运行日志的 WAVE 行取真实路径（相对 local_root）。"""
+        log = "\n".join([
+            "WAVE module=dut variant=base case=basic seed=7 attempt=primary "
+            "path=pub_code/work/dut/waves/a.fst",
+            "CASE_END module=dut variant=base case=basic seed=7 attempt=primary "
+            "result=PASS pass=1 fail=0 log=x.log",
+        ])
+        transport = self._transport(sys_name="demo", capability="sim",
+                                    scenario="pubip", module="dut")
+        self.assertEqual(transport.waves("all", log),
+                         ["pub_code/work/dut/waves/a.fst"])
+        self.assertEqual(transport.waves("off", ""), [])
 
     def test_pull_lists_local_products_without_transferring(self):
         _write(os.path.join(self.root, "demo", "lint", "chk.rpt"), "ok\n")

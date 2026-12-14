@@ -17,16 +17,6 @@ def _compile_line(script):
 
 
 class TbTests(RepoTest):
-    def test_fsdb_compile_line_matches_sample(self):
-        result = run_sim({
-            "scenario": "pubip", "module": "pubip_counter", "wave": "fsdb", "dry_run": True,
-        })
-        got = _compile_line(result["summary"])
-        sample = os.path.join(checkout_root(), "framework", "tests", "data", "pubip_counter_fsdb_compile.txt")
-        with open(sample, encoding="utf-8") as fh:
-            expect = re.sub(r"\s+", " ", fh.read()).strip()
-        self.assertEqual(got, expect)
-
     def test_pub_code_tb_gate(self):
         findings = scan_tc(os.path.join(self.root, "pub_code"))
         blocking = [item for item in findings if item.get("level") != "hint"]

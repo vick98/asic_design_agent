@@ -18,7 +18,6 @@
 - `rules/pubip.md`（参数/端口生成区由 `pub_code/` 的 RTL 生成，正文手写）
 - `skills/<role>/SKILL.md`
 - 主持拆成 `host_design`（停点 1–6）和 `host_code`（停点 7–12），分别指向 `rules/host/design.md`、`rules/host/code.md`
-- `.mcp.json`（剖面有 `eda_mcp` 配置时）
 
 `rules/` 下**只有** `rules/steps.md` 与 `rules/pubip.md` 是生成物；其余 `rules/**` 是手写源文档，`render()` 一个字节都不写
 （守卫见 `framework/tests/test_hosts.py::test_render_does_not_touch_rules`，产物与源一致见同文件的

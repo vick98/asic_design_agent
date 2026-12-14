@@ -1,14 +1,14 @@
 """信号表达式 DSL 与 4 值求值。
 
-供 `windows`（时间窗搜索）与调试查询使用：把一句布尔/算术表达式按 fsdbq 的
-4 值位串口径求值。设计口径：
+供 `windows`（时间窗搜索）与调试查询使用：把一句布尔/算术表达式按 WaveSource
+的 4 值位串口径求值。设计口径：
 
-* **值统一表示**：位向量（0/1/x/z 的位串，带位宽）或实数。fsdbq 原始值
+* **值统一表示**：位向量（0/1/x/z 的位串，带位宽）或实数。波形原始编码值
   （``b0101``/``b1``/``bx``/``r3.14``）与本模块的 :class:`V` 互转。
 * **不可决不冒充可决**：任何含 x/z 的比较、算术、移位结果为 x（undecidable）；
   ``===``/``!==`` 按字面（x 匹配 x）恒可决；逻辑运算用三值 Kleene 语义
   （``x&&0=0``、``x||1=1``）。
-* **无符号口径**：fsdbq 值不带符号信息，比较与算术一律按无符号处理；
+* **无符号口径**：波形编码值不带符号信息，比较与算术一律按无符号处理；
   有符号数的判读建议直接给原值（bin/hex）由人判读，或在表达式里写
   显式补码换算。这是已知边界，不是缺陷。
 
@@ -108,7 +108,7 @@ class V:
 
     # ---- 表示 ----
     def raw(self) -> str:
-        """转回 fsdbq 口径字符串（``b0101``/``bx``/``r3.14``）。"""
+        """转回波形原始编码字符串（``b0101``/``bx``/``r3.14``）。"""
         if self.bits is None:
             return "r%r" % (self.real,)
         if not self.bits:
@@ -142,7 +142,7 @@ class V:
 
 
 def value_from_fsdb(raw: Optional[str]) -> V:
-    """fsdbq 原始值（``b0101``/``b1``/``bx``/``r3.14``）→ :class:`V`。
+    """波形原始编码（``b0101``/``b1``/``bx``/``r3.14``）→ :class:`V`。
 
     None / 空串 / 未在波形里出现过一律按 x（不可决）处理——查不到值
     不能冒充 0。
@@ -648,14 +648,14 @@ def _eval_un(op: str, x: V) -> V:
 
 
 def _select(bits: List[str], msb_index: int) -> str:
-    """按 ``sig[i]`` 语义取位：i 以 **LSB=0** 计（fsdbq 位串 LSB 在末尾）。"""
+    """按 ``sig[i]`` 语义取位：i 以 **LSB=0** 计（波形位串 LSB 在末尾）。"""
     if msb_index < 0 or msb_index >= len(bits):
         return "x"
     return bits[len(bits) - 1 - msb_index]
 
 
 def evaluate(node, get_value: Callable[[str], Optional[str]]) -> V:
-    """对语法树求值。``get_value(信号全路径)`` 返回 fsdbq 原始值或 None。
+    """对语法树求值。``get_value(信号全路径)`` 返回波形原始编码或 None。
 
     None（波形里没有该信号/该时刻之前无值）一律按 x 处理。
     """

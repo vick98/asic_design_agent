@@ -1,6 +1,6 @@
 """时间窗搜索：布尔条件在波形里何时成立，答案是**区间**而不是值流。
 
-设计要点（与 wave-mcp 的 find_time_windows 同一口径，落地在我们的 fsdbq 上）：
+设计要点（与既有时间窗查询同一口径，落地在本地 WaveSource 上）：
 
 * **事件驱动扫描**：谓词只在被引用信号变化时才可能变值，所以只在"任一引用
   信号的变化时刻"求值，不做采样网格——不漏毛刺，也不会因网格太粗错过短窗。
@@ -9,8 +9,8 @@
 * **窗口语义**：区间 ``[start, end)`` 左闭右开；窗口末端仍为真的区间标
   ``open_ended``；``min_duration`` 过滤"至少持续多久"的查询。
 
-数据通路：一次 ``fs.wave(全部引用信号)``（一个 fsdbq 进程）拿到窗口内全部
-值变与种子值，之后纯内存扫描。
+数据通路：一次 ``source.wave(全部引用信号)`` 拿到窗口内全部值变与种子值，
+之后纯内存扫描（FST/VCD/内存实现同一接口）。
 """
 
 from __future__ import annotations
@@ -18,35 +18,37 @@ from __future__ import annotations
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import predicate
-from .fsdb import Fsdb
+from .wave_source import WaveSource
 
 __all__ = ["find_time_windows", "eval_at_time"]
 
 _MAX_CHANGES = 1_000_000  # 单信号值变上限；超出即截断并在结果里声明
 
 
-def _signal_changes(fs: Fsdb, names: Sequence[str], t0: int, t1: int):
-    """一次 fsdbq 调用取全部信号的值变；返回 (changes_by_name, missing)。"""
-    res = fs.wave(list(names), clock="none", t0=t0, t1=t1, max_changes=0)
+def _signal_changes(source: WaveSource, names: Sequence[str], t0: int, t1: int):
+    """一次 WaveSource.wave 取全部引用信号的值变；返回 (changes_by_name, missing)。
+
+    不猜文件后缀：FST/VCD/内存实现都由 WaveSource 承担（方案 §7.4）。
+    """
+    waves = source.wave(list(names), t0, t1, max_changes=0)
     changes: Dict[str, List[Tuple[int, str]]] = {}
     missing: List[str] = []
-    for ws in res.signals:
+    for ws in waves:
         if not ws.found:
             missing.append(ws.requested)
             continue
         changes[ws.requested] = list(ws.changes)
-    # 请求名与解析名可能不同（fsdbq 按原文回填 resolved；这里 requested 即原文）
-    return changes, missing, res
+    return changes, missing
 
 
-def _truth_changes(fs: Fsdb, node, names: Sequence[str], t0: int, t1: int):
+def _truth_changes(source: WaveSource, node, names: Sequence[str], t0: int, t1: int):
     """把各信号的值变折成谓词真值的变化序列 [(t, truth)]。
 
     truth 取 ``true`` / ``false`` / ``undecidable``。
     """
-    changes, missing, res = _signal_changes(fs, names, t0, t1)
+    changes, missing = _signal_changes(source, names, t0, t1)
     if missing:
-        return None, missing, None
+        return None, missing
 
     events = sorted({t for tl in changes.values() for (t, _v) in tl if t0 < t <= t1})
     cur: Dict[str, Optional[str]] = {n: None for n in names}
@@ -79,11 +81,11 @@ def _truth_changes(fs: Fsdb, node, names: Sequence[str], t0: int, t1: int):
         if out and out[-1][1] == truth:
             continue  # 真值没变不重复记
         out.append((t, truth))
-    return out, [], res
+    return out, []
 
 
 def find_time_windows(
-    fs: Fsdb,
+    source: WaveSource,
     expr: str,
     t0: int,
     t1: int,
@@ -115,13 +117,13 @@ def find_time_windows(
         return {"status": "error", "error_type": "empty_predicate",
                 "error": "表达式没有引用任何信号"}
 
-    seq, missing, _res = _truth_changes(fs, node, names, t0, t1)
+    seq, missing = _truth_changes(source, node, names, t0, t1)
     if seq is None:
         return {"status": "error", "error_type": "signal_not_found",
                 "error": "表达式引用的信号不在波形里: " + "、".join(missing[:5]),
                 "missing": missing,
                 "hint": "先用 signals/query 拿准确全路径"}
-    # names 里的原文与 fsdbq resolved 可能不同：报告用原文即可（requested）
+    # names 里的原文与后端 resolved 可能不同：报告用原文即可（requested）
     # 若 resolved 存在，补充报告
     # （changes 用 requested 键，fs.wave 回填 requested=原文）
 
@@ -160,7 +162,7 @@ def find_time_windows(
     }
 
 
-def eval_at_time(fs: Fsdb, expr: str, t: int) -> dict:
+def eval_at_time(source: WaveSource, expr: str, t: int) -> dict:
     """单点求值（窗口调试辅助）：给该时刻的真值与各信号原值。"""
     try:
         node = predicate.parse_expr(expr)
@@ -169,15 +171,16 @@ def eval_at_time(fs: Fsdb, expr: str, t: int) -> dict:
     names = predicate.collect_signals(node)
     if not names:
         return {"status": "error", "error_type": "empty_predicate", "error": "表达式没有引用任何信号"}
-    res = fs.wave(list(names), clock="none", t0=0, t1=t, max_changes=0)
+    # 单点求值要包含 t 时刻的同刻事件（窗口用 [0, t+1)），与 value(post) 口径一致。
+    waves = source.wave(list(names), 0, t + 1, max_changes=0)
     values: Dict[str, Optional[str]] = {}
     missing: List[str] = []
-    for ws in res.signals:
+    for ws in waves:
         if not ws.found:
             missing.append(ws.requested)
             values[ws.requested] = None
         else:
-            values[ws.requested] = ws.value_at(t)
+            values[ws.requested] = ws.value_at(t) if ws.changes else None
     if missing:
         return {"status": "error", "error_type": "signal_not_found",
                 "error": "信号不在波形里: " + "、".join(missing[:5]),

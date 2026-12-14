@@ -36,7 +36,7 @@
 | 工具组开关 | `src/eda_mcp/config.py` | 新增 `ALL_GROUPS`（env/fsdb/wave/npi/flow/shell）与 `enabled_groups()`；`defaults()` 增加 `security.enabled_groups`（空 = 全开）；`ENV_MAP` 增加 `EDA_MCP_ENABLED_GROUPS` |
 | 工具组开关 | `src/eda_mcp/server.py` | 新增 `TOOL_GROUPS` 映射；`tool_functions(cfg)` 按组过滤（未启用组的工具不注册）；`make_server` 透传 cfg |
 | 工具组开关 | `src/eda_mcp/cli.py` | 新增 `CLI_GROUPS` 映射；`build_parser(cfg)` 按组注册子命令（未启用组不注册）；`serve` 不分组 |
-| 工具组开关示例配置 | `config/eda-mcp.example.toml` | `[security]` 增加 `enabled_groups` 注释与示例（本框架只用 `env,fsdb,wave,npi`，flow 与 shell 关闭） |
+| 工具组开关示例配置 | ~~`config/eda-mcp.example.toml`~~ | **P4a 已删除**：示例配置随 FFR/fsdbq/商业链移除；其 `fsdbq_bin`/`verdi_home` 为无消费者死键，开源版配置只保留剖面 `profile.yaml` |
 | 去主机化 | `tests/integration/npi_smoke.py` | 默认路径改占位符（主机相关值不进本目录，只在剖面，启动时经 `EDA_MCP_*` 环境变量传入） |
 | 测试 | `tests/test_wave_extract.py` | 新增 10 个用例：valid 门控与拍号、无 valid 全沿、negedge、时间窗口、多节点各一文件、`--max-changes 0` 不抽稀、JSON 契约、5 类错误路径（假 fsdbq 支持窗口过滤并把调用参数记入 `$EDA_MCP_TEST_ARGS_LOG`） |
 | 测试 | `tests/test_groups.py` | 新增 9 个用例：缺省全开、映射覆盖全部工具、子集过滤 MCP 工具列表、未知组报错、`EDA_MCP_ENABLED_GROUPS` 覆盖、CLI 子命令按组注册/不注册、`wave_extract` 子命令参数、缺省全注册 |

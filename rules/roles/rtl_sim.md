@@ -16,7 +16,7 @@
 2. 编译：`python3 script/framework.py run sim --sys <sys> --scenario <场景> --compile-only`（dry-run 先看脚本）
 3. 运行：`python3 script/framework.py run sim --sys <sys> --scenario sys` 全量回归；需要重复时用 `--seed` 换种子，种子进运行记录
 4. 判定：逐 seed 读 RESULT 汇总；全 PASS 且覆盖率达标才成立（阈值来源顺序见 `rules/sim.md`）
-5. 失败调试：按 `rules/debug.md` 先看日志第一条报错与 RESULT，再进 §波形与设计查询——默认 `dbg <sys> wave`/`dbg <sys> npi trace`/`dbg <sys> extract`，不改 TB；拿不到 FSDB 才按 §序列级节点导出（后备）落盘
+5. 失败调试：按 `rules/debug.md` 先看日志第一条报错与 RESULT，再进 §波形与设计查询——默认 `dbg <sys> wave`/`dbg <sys> extract`/`dbg <sys> windows`/`dbg <sys> diff`/`dbg <sys> fsm`，全部本地 FST/VCD，不改 TB
 6. 结论落侧：开调试事项记退回侧——TB 问题 → `item <sys> open --kind 调试 --side tb --text "<事项一句话>"`；RTL 问题 → `--side rtl`；规格问题 → `--side spec`；证据用 `item <sys> set --id <M号> --text "<当前做法>" --evidence <路径或R号>` 挂上，收敛后 `item <sys> end --id <M号>` 闭合
 7. 回路保护：与 tb_build 的迭代不超过 4 轮（同一调试事项 `item set` 计轮），未收敛必须上报
 

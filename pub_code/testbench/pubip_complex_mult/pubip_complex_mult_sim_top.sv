@@ -61,9 +61,7 @@ module pubip_complex_mult_sim_top;
         tb_test_base tb;
 
         if (!$value$plusargs("TC=%s", tc_name)) tc_name = "tc_all";
-        if ($value$plusargs("SEED=%d", seed)) begin
-            $srandom(seed);
-        end
+        `TB_SEED_INIT
 
         tb = pubip_complex_mult_tc_factory::create(tc_name);
         if (!$cast(t, tb)) $fatal(1, "TC cast fail: %s", tc_name);
@@ -78,6 +76,6 @@ module pubip_complex_mult_sim_top;
     //----------- 调试代码区（DEBUG_CODE_EN 宏隔离，编译加 +define+DEBUG_CODE_EN） ------------
     // 波形文件：由 TB_CASE_BEGIN 宏按用例自动切换 <TB_DUMP_TAG>_case<N>.vcd（默认 wave_caseN.vcd，见 rules/tb.md 6.3 节）
     // 波形标签：可选 +define+TB_DUMP_TAG="pubip_complex_mult" 覆盖默认前缀 "wave"（ifndef 保护）
-    // 随机种子：+SEED=<n>（运行参数，$srandom(seed) 播种生效，见 rules/sim.md）
+    // 随机种子：+SEED=<n>（运行参数；商业工具走 $srandom，开源由 `TB_SEED_INIT 适配，见 rules/sim.md）
 endmodule
 `endif //U_PUBIP_COMPLEX_MULT_SIM_TOP

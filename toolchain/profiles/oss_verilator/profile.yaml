@@ -1,0 +1,14 @@
+# 开源仿真剖面：Verilator 本机执行（P1b 起逐步成为开源版生产入口）。
+# P1b 只在 ADF_ROOT 沙箱里把 active 指到这里做恢复验证；仓库 toolchain/active 的切换在 P4 收口。
+id: oss_verilator
+title: 开源 Verilator 本机剖面（P1b 逐例调度）
+transport: local
+local_root: ""
+mirror_root: ""
+tools:
+  sim: {available: true}
+expect_versions:
+  sim: "5.048"
+wave_formats: [fst, vcd]
+# 覆盖率：尚未适配 --coverage。run sim --coverage 在入口显式拒绝并给诊断（R1d），
+# 不生成覆盖率标志或通过证据；覆盖率闸门与阈值不变。

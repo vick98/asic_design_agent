@@ -1,4 +1,9 @@
 pyyaml
+# 开源调试观察面（P2）：FST/VCD 波形读取（pywellen）。离线环境可用
+# `python3 -m pip install --target work/deps pywellen` 后加 PYTHONPATH=work/deps。
+pywellen
+# P4 正式安装机制：观察面实现随仓库安装（含 pywellen extra），不再拼 sys.path。
+./toolchain/eda-mcp[wave]
 # 可选：pyslang（RTL 端口真值解析，framework/rtlports.py）。装了用 AST 求值，
 # 参数化位宽也能算实值；没装回退正则解析（tb-gen 端口校验降级提示，不阻断）。
 # pyslang

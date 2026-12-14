@@ -164,6 +164,10 @@ class ProfileTests(RepoTest):
         root = os.path.join(checkout_root(), "framework")
         for dirpath, dirnames, files in os.walk(root):
             dirnames[:] = [name for name in dirnames if name != "__pycache__"]
+            # tests/data 是测试夹具（含迁移来的商业示例脚本文本），不是框架实现；
+            # 执行代码里仍严禁厂商 token。
+            if "/tests/data/" in dirpath.replace(os.sep, "/"):
+                continue
             for fn in files:
                 if not fn.endswith((".py", ".md", ".yaml")):
                     continue

@@ -218,7 +218,7 @@ class NewInteractionModelTests(RepoTest):
     def test_debug_routes_fix_and_loops_through_items(self):
         text = _rules("debug.md")
         self.assertIn("## 波形与设计查询", text)
-        for word in ("dbg", "rules/waveform.md", "+nolibcell", "-fno-lto",
+        for word in ("dbg", "rules/waveform.md", "FST/VCD", "on-fail",
                      "item <sys> open", "--side tb|rtl|spec", "item <sys> set", "item <sys> end",
                      "L0/L1 由智能体按证据自行决定", "L2/L3 是决策",
                      "blocked_by_items", "停点总表", "rules/waveform.md"):

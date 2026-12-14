@@ -1,7 +1,7 @@
-"""WaveDrom 时序图生成 —— 原 `aic_tool_trace` 的服务器侧等价实现。
+"""WaveDrom 时序图生成（开源观察面）。
 
-逻辑为 ``~/Desktop/aicer/aic_tool/src/{clock_detector,wave_generator,vcd_parser}.cpp``
-的 1:1 移植，取数改为 FFR（:mod:`eda_mcp.fsdb`），**输出 JSON 与原工具逐字节一致**。
+取数由 WaveSource（``wave_from_source``）或调用方传入的信号值变承担；JSON 结构
+与字符表沿用本仓库既有约定，不依赖任何商业读取层。
 
 设计要点（与原工具对齐的语义细节，改动前务必核对）：
 
@@ -410,3 +410,71 @@ def query_signal_text(results: Sequence[Signal], query_name: str) -> str:
     for r in results:
         out.append("  %s [%s] %s" % (_pad(r.hier, 50), _pad(str(r.width), 6), r.vtype))
     return "\n".join(out) + "\n"
+
+def wave_from_source(source, requested, start_time, end_time, clock=None):
+    """从 WaveSource 生成 WaveDrom dict（与 WaveDrom 类同一生成器/同一字符规则）。
+
+    有 clock：按周期沿采样（WaveDrom.generate）；无 clock：按事件段渲染（同一
+    _render/_value_at/字符规则），供 dbg wave 与旧 wavedrom 路径共用。
+    """
+    import json as _json
+    from .wellen_source import open_source  # noqa: F401
+    table = SignalTable(source.signals(limit=0))
+    if clock:
+        clock_wave = source.wave([clock], 0, None)[0]
+        if not clock_wave.found:
+            raise KeyError("波形里没有时钟：%s" % clock)
+        changes = list(clock_wave.changes)
+        rising, falling = [], []
+        for (prev_t, prev_v), (t, v) in zip(changes, changes[1:]):
+            if prev_v == "b0" and v == "b1":
+                rising.append(t)
+            elif prev_v == "b1" and v == "b0":
+                falling.append(t)
+        engine = WaveDrom(table, clock, clock_wave.idcode, rising, falling,
+                          lambda hier: source.wave([hier], 0, None)[0].changes)
+        result = _json.loads(engine.generate(requested, start_time, end_time))
+        rising_window = cycle_rising_times(rising, start_time, end_time)
+        samples = compute_sample_times(rising_window, falling)
+        for entry in result.get("signal", []):
+            match, sig = table.resolve(entry.get("name", ""))
+            if sig is None or sig.width == 1:
+                continue
+            changes = source.wave([sig.hier], 0, None)[0].changes
+            entry["data_full"] = [_value_at(changes, tick) or "missing" for tick in samples]
+        return result
+
+    entries = []
+    for path in requested:
+        match, sig = table.resolve(path)
+        if sig is None:
+            entries.append({"name": path + "_notfind", "wave": "x", "period": 2})
+            continue
+        wave = source.wave([path], start_time, end_time)[0]
+        breaks = sorted({start_time} | {tick for tick, _v in wave.changes
+                                       if start_time < tick < end_time})
+        points = breaks + [end_time]
+        chars, labels, full = [], [], []
+        prev = None
+        for index in range(len(breaks)):
+            point = points[index]
+            value = _value_at(wave.changes, point)
+            if value is None:
+                value = "x"
+            if sig.width == 1:
+                char = single_bit_wave_char(value)
+            else:
+                char = multi_bit_wave_char(value)
+                full.append(value)
+                if char in ("=", "2", "3", "4", "5"):
+                    labels.append(format_data_label(value))
+            chars.append("." if index > 0 and value == prev else char)
+            prev = value
+        entry = {"name": path, "wave": "".join(chars), "period": 2}
+        if labels:
+            entry["data"] = labels
+        if sig.width > 1:
+            entry["data_full"] = full
+        entries.append(entry)
+    return {"signal": entries}
+

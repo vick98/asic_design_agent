@@ -1,0 +1,13 @@
+# P0b 最小开源探针剖面。
+# 用途：在纯本机、纯开源依赖（Verilator）上验证波形生产/读取，供 P1b 正式 driver 复用；
+# P0 不切换生产入口（toolchain/active 仍是 example），探针只在 ADF_ROOT 沙箱里把 active 指到这里。
+# 已实测版本：Verilator 5.048（2026-04-26）、pywellen 0.25.7、Python 3.14.5。
+id: oss_probe
+title: P0b 最小开源探针剖面（Verilator 本机执行）
+transport: local
+local_root: ""
+mirror_root: ""
+tools:
+  sim: {available: true}
+expect_versions:
+  sim: "5.048"

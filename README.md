@@ -263,8 +263,6 @@ python3 script/framework.py selftest
 
 # —— 环境、写权限台账与 EDA 调试
 python3 script/framework.py doctor
-python3 script/framework.py doctor --mcp
-python3 script/framework.py eda-mcp install
 python3 script/framework.py lock list
 python3 script/framework.py tb-gen <sys> --dut <dut>
 python3 script/framework.py waive <sys> add --rule S1 --where info_input/<sys>_info_overview.md --decision D0-001
@@ -275,7 +273,9 @@ python3 script/framework.py dbg <sys> signals --case <用例> --module <m>
 python3 script/framework.py dbg <sys> wave --case <用例> --signal <信号>
 python3 script/framework.py dbg <sys> value --case <用例> --signal <信号> --time <时间>
 python3 script/framework.py dbg <sys> extract --case <用例> --clock <时钟>
-python3 script/framework.py dbg <sys> npi trace <信号全路径>
+python3 script/framework.py dbg <sys> windows --expr "<布尔条件>"
+python3 script/framework.py dbg <sys> diff --run R001 --run R002
+python3 script/framework.py dbg <sys> fsm --signal <状态寄存器> --clock <时钟>
 ```
 
 补充说明：
@@ -285,7 +285,7 @@ python3 script/framework.py dbg <sys> npi trace <信号全路径>
 - `tick` 按四相位自动推进：指纹失效退回并级联、依赖定稿的未开始停点自动启动、判据齐备的停点自动完成或置送审态（待里程碑）、复核恢复。
 - `advance` 只保留主动退回（`--to 进行中`）和带违例送审（`--to 已送审 --allow-violation --decision <D号>`）两种用法，其余调用不改状态。
 - 结构生成（行 5）由 `tick` 自动完成，逻辑块设计（行 6）随 M2 收口；换机器只改 `toolchain/profiles/` 与 `toolchain/active`。
-- `dbg` 是 EDA MCP 观察面：`waves`/`signals` 先看有什么、`wave` 出 WaveDrom 时序图、`extract` 按时钟沿与 valid 逐拍导出节点序列（整帧比对用它，别往 TB 里插探针）、`npi trace` 查 elaboration 后的真实驱动。装法与自检见 `rules/waveform.md`、`rules/debug.md`。
+- `dbg` 是本地开源调试观察面（FST/VCD）：`waves`/`signals` 先看有什么、`wave` 出 WaveDrom 时序图、`extract` 按时钟沿与 valid 逐拍导出节点序列（整帧比对用它，别往 TB 里插探针）、`windows` 找条件成立区间、`diff` 定位首分歧、`fsm` 出状态转移。采样口径与二态限制见 `rules/waveform.md`、`rules/debug.md`。
 
 ## 子系统目录结构
 
@@ -345,10 +345,10 @@ demo/
 
 ## 工具链与环境
 
-- **环境配置作业书：[toolchain/SETUP.md](toolchain/SETUP.md)（写给 AI agent 读）**——agent 按它收集信息、建剖面、改驱动、跑 `doctor` 验证链；换机器/换工具链也走同一份作业书。
+- **环境配置作业书：[toolchain/SETUP.md](toolchain/SETUP.md)（写给 AI agent 读）**——本仓库默认入口是开源剖面 `oss_verilator`；SETUP.md 的商业 EDA 主机章节只在确有远端商业工具链时参考，开源安装见上方 `pip install ./toolchain/eda-mcp[wave]`。
 - 工具、主机、路径只写在 `toolchain/profiles/<剖面>/`；`toolchain/active` 一行指定当前剖面（仓库自带 `example`（占位符示例，按你的 EDA 主机与工具链改）与 `_template` 起手模板）。
 - 换机器/换工具链通常只改剖面配置与 `toolchain/active`，不用动规则与流程。
-- 远端 EDA 调试走 `eda-mcp`：`python3 script/framework.py eda-mcp install` 装到 EDA 主机，再用 `python3 script/framework.py doctor --mcp` 看结论；MCP 客户端配置见仓库根 `.mcp.json`。仓库内的 `toolchain/eda-mcp/` 是上游组件，保留其原始作者与许可信息。
+- 波形观察面随仓库安装：`python3 -m pip install ./toolchain/eda-mcp[wave]`（或 `uv pip install ...`），之后 `dbg doctor` 自检；不再有 MCP 服务、SSH 远端安装或 `.mcp.json`。仓库内的 `toolchain/eda-mcp/` 保留其原始作者与许可信息。
 
 ## 夹具与自检
 
@@ -375,7 +375,7 @@ demo/
 | 渲染物 | 引擎随每次事务从 `state.json`/`events.jsonl` 重生成的派生物（`*_status.md`、`*_decision.md`、`*_brief.md`、里程碑审阅包、签核记录）：给人读、给 git diff，不手改 |
 | `fx` | 定点数值计算器；位宽、合计、地址容量、饱和界只粘贴它的输出 |
 | `run` | 工具运行入口：仿真、lint、覆盖率、综合、时序 |
-| `dbg` | EDA MCP 调试观察面：波形、信号、逐拍导出、elaboration 驱动追溯 |
+| `dbg` | 本地开源调试观察面：FST/VCD 波形、信号、单点、逐拍导出、区间、首分歧、状态转移 |
 
 ## 常见问题
 
@@ -402,4 +402,4 @@ demo/
 - 作者：vick
 - 邮箱：ykun@yk9811.com
 
-本仓库的脚本代码与文档首行均带作者信息注释（`# 作者：vick 邮箱：ykun@yk9811.com` 或 Markdown 的 `<!-- 作者：vick 邮箱：ykun@yk9811.com -->`）；生成物（`AGENTS.md`、`skills/**`、`rules/steps.md`、`rules/pubip.md`）由生成器写入同一注释。无注释语法的 JSON 配置文件（`.mcp.json`、`framework/delivery_schema.json`）不写注释；`pub_code/` 的 IP 设计代码（文件头用 FILE_HEADER 注释）与 `toolchain/eda-mcp/` 的上游组件不在该注释范围内。
+本仓库的脚本代码与文档首行均带作者信息注释（`# 作者：vick 邮箱：ykun@yk9811.com` 或 Markdown 的 `<!-- 作者：vick 邮箱：ykun@yk9811.com -->`）；生成物（`AGENTS.md`、`skills/**`、`rules/steps.md`、`rules/pubip.md`）由生成器写入同一注释。无注释语法的 JSON 配置文件（`framework/delivery_schema.json`）不写注释；`pub_code/` 的 IP 设计代码（文件头用 FILE_HEADER 注释）与 `toolchain/eda-mcp/` 的上游组件不在该注释范围内。

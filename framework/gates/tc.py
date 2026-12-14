@@ -112,6 +112,37 @@ def referenced_platforms(filelist):
     return names or None
 
 
+def sys_platform_dut(sys_root, sys_name):
+    """系统级入口的 DUT：从 `<sys>_tb.f` 实际引用的平台解析，必须唯一。
+
+    R1b：不再把 --sys 名直接拼成仿真顶层。找不到清单、解析不到平台、
+    引用平台不在 testbench 下、或引用多个平台无法唯一确定时抛 ValueError，
+    由调用方显式报错——不猜顶层。
+    """
+    filelist = os.path.join(sys_root, "testbench", "%s_tb.f" % sys_name)
+    if not os.path.isfile(filelist):
+        raise ValueError(
+            "系统级仿真入口需要 %s/testbench/%s_tb.f：清单不存在，无法确定仿真顶层（不猜）"
+            % (sys_name, sys_name))
+    names = referenced_platforms(filelist)
+    if not names:
+        raise ValueError(
+            "%s_tb.f 里解析不到 testbench/<平台>/ 引用，无法确定仿真顶层（不猜）"
+            % sys_name)
+    platforms = {os.path.basename(item): item for item in _platforms(sys_root)}
+    missing = sorted(name for name in names if name not in platforms)
+    if missing:
+        raise ValueError(
+            "%s_tb.f 引用的平台在 testbench 下找不到：%s（不猜顶层）"
+            % (sys_name, "、".join(missing)))
+    duts = sorted({_dut_of(platforms[name]) for name in sorted(names)})
+    if len(duts) != 1 or not duts[0]:
+        raise ValueError(
+            "%s_tb.f 引用的平台无法唯一确定 DUT：%s（不猜顶层）"
+            % (sys_name, "、".join(duts or sorted(names))))
+    return duts[0]
+
+
 def _cases(tc_dir, dut):
     names = set()
     if not os.path.isdir(tc_dir):
@@ -355,3 +386,152 @@ def platform_state(base, platform_name):
     if any(item.get("level") != "hint" for item in findings):
         return "用例已装配"
     return "tc_check 通过"
+
+def _condition_map(text):
+    """行号 → 该行所在 `ifdef 区域的宏名集合（`ifndef 头守卫不计）。
+
+    只用于枚举变体分组：`else 分支与触发分支按同一条件名处理（当前用例文件没有
+    依赖 `else 语义分组的用例；将来出现时在这里补条件取反）。
+    """
+    import re as _re
+    lines = text.splitlines()
+    guard_open = set()
+    for i in range(len(lines) - 1):
+        matched = _re.match(r"`ifndef\s+(\w+)", lines[i].strip())
+        if matched and _re.match(r"`define\s+" + _re.escape(matched.group(1)) + r"\b",
+                                lines[i + 1].strip()):
+            guard_open.add(i)
+    result = {}
+    stack = []
+    for i, raw in enumerate(lines):
+        stripped = raw.strip()
+        matched = _re.match(r"`ifdef\s+(\w+)", stripped)
+        if matched:
+            if i not in guard_open:
+                stack.append(matched.group(1))
+            continue
+        matched = _re.match(r"`ifndef\s+(\w+)", stripped)
+        if matched:
+            if i not in guard_open:
+                stack.append(None)  # 非条件守卫：不计入变体
+            continue
+        if _re.match(r"`endif\b", stripped):
+            if stack:
+                stack.pop()
+            continue
+        if stripped.startswith("`else"):
+            result[i] = frozenset(item for item in stack if item)
+            continue
+        result[i] = frozenset(item for item in stack if item)
+    return result
+
+
+def _factory_conditions(path):
+    """factory 里每个注册用例的编译条件（`ifdef 宏名集合）。"""
+    text = strip_line_comments(_read(path))
+    conditions = _condition_map(text)
+    found = {}
+    for i, line in enumerate(text.splitlines()):
+        matched = re.search(r'"tc_([A-Za-z0-9_]+)"\s*:', line)
+        if matched and matched.group(1) not in ("base", "all"):
+            found[matched.group(1)] = conditions.get(i, frozenset())
+    return found
+
+
+def _tcall_conditions(path, dut):
+    """tc_all 里每个被聚合用例的编译条件（`ifdef 宏名集合）。"""
+    text = strip_line_comments(_read(path))
+    conditions = _condition_map(text)
+    found = {}
+    pattern = re.compile(r"%s_tc_(?!base\b|all\b)(\w+)\s+(\w+)\s*=\s*new\s*\(" % re.escape(dut))
+    for i, line in enumerate(text.splitlines()):
+        matched = pattern.search(line)
+        if matched:
+            found[matched.group(1)] = conditions.get(i, frozenset())
+    return found
+
+
+def case_manifest(sys_root, module="", only=None):
+    """只读用例枚举：复用 factory / tc_all / 用例文件三方数据，返回变体分组清单。
+
+    返回 {"module": <请求的模块或空>, "cases": [
+        {"module": dut, "case": 用例名, "variant": 变体名, "defines": [宏名…],
+         "aggregated": 是否被 tc_all 聚合}]}。
+    变体名：无编译条件为 "base"，否则按宏名排序后用 "+" 连接（同一条件只算一个变体）。
+    多平台（sys 场景）按平台依次展开，每行都带 module，调用方不必另维护清单。
+    """
+    rows, duts = [], []
+    for platform in _platforms(sys_root):
+        dut = _dut_of(platform)
+        if not dut or (module and dut != module):
+            continue
+        if only is not None and dut not in only:
+            continue
+        duts.append(dut)
+        tc_dir = os.path.join(platform, "tc")
+        files = _cases(tc_dir, dut)
+        factory = os.path.join(tc_dir, dut + "_tc_factory.svh")
+        tcall = os.path.join(tc_dir, dut + "_tc_all.sv")
+        fac = _factory_conditions(factory) if os.path.isfile(factory) else {}
+        agg = _tcall_conditions(tcall, dut) if os.path.isfile(tcall) else {}
+        for case in sorted(files | set(fac) | set(agg)):
+            defines = sorted(fac.get(case, frozenset()) | agg.get(case, frozenset()))
+            rows.append({
+                "module": dut,
+                "case": case,
+                "variant": "base" if not defines else "+".join(defines),
+                "defines": defines,
+                "aggregated": case in agg,
+            })
+    return {"module": module or (duts[0] if duts else ""), "cases": rows}
+
+
+def expected_cases(manifest, defines=(), seeds=()):
+    """按请求的编译宏冻结预期清单：base 变体必跑，其他变体在其宏全部给出时才预期。
+
+    缺变体时该变体的用例**不**进预期（不许把没编译的用例误记为已执行）。
+    R1a：条件宏按名称匹配；`--define NAME=值` 与 `--define NAME` 等价地命中 NAME 变体，
+    配置值只影响编译参数，不参与变体命名。
+    返回 [(module, variant, case, seed)…]；seed 为空时用 "" 表示未指定。
+    """
+    wanted = {str(item).split("=", 1)[0].strip() for item in (defines or ())
+              if str(item).strip()}
+    seeds = [str(item) for item in (seeds or []) if str(item)] or [""]
+    rows = []
+    for row in manifest.get("cases") or []:
+        cond = set(row.get("defines") or ())
+        if cond and not cond <= wanted:
+            continue
+        for seed in seeds:
+            rows.append((row.get("module") or manifest.get("module") or "",
+                         row["variant"], row["case"], seed))
+    return rows
+
+
+def check_case_coverage(expected, observed):
+    """按 (module, variant, case, seed) 多重集核对首跑执行清单。
+
+    只比总数会把“漏一例 + 重复另一例”判成通过（§6.2）：这里比多重集，
+    少跑、多跑、重复都进 missing/unexpected/duplicate，三者任一非空即不通过。
+    """
+    from collections import Counter
+
+    def norm(item):
+        if isinstance(item, dict):
+            return (item.get("module") or "", item.get("variant") or "",
+                    item.get("case") or "", str(item.get("seed") or ""))
+        return tuple(str(part) for part in item)
+
+    want = Counter(norm(item) for item in expected or [])
+    got = Counter(norm(item) for item in observed or [])
+    missing = sorted(want - got)
+    unexpected = sorted(got - want)
+    duplicates = sorted(key for key in got if got[key] > want.get(key, 0))
+    return {
+        "ok": not missing and not unexpected,
+        "expected": sum(want.values()),
+        "observed": sum(got.values()),
+        "missing": ["%s/%s/%s/seed=%s" % key for key in missing],
+        "unexpected": ["%s/%s/%s/seed=%s" % key for key in unexpected],
+        "duplicate": ["%s/%s/%s/seed=%s" % key for key in duplicates],
+    }

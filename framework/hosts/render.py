@@ -18,7 +18,6 @@
 
 import os
 
-from framework import eda_mcp
 from framework import flow
 from framework import pubip_doc
 from framework.paths import project_root
@@ -292,11 +291,5 @@ def render():
             "description": host["description"],
         }) + "\n" + body
         written.append(_write(os.path.join(root, "skills", host["id"], "SKILL.md"), skill))
-    # 按当前剖面生成仓库根 `.mcp.json`（MCP 客户端经 SSH 启动远端
-    # eda-mcp-server）。与 AGENTS.md 一样属于生成物，逐字节比对测试见
-    # framework/tests/test_mcp_config.py。剖面没有 eda_mcp 字段时不生成；
-    # 已存在的旧文件不在这里删（可能是手工配置，由开发者处置）。
-    mcp_text = eda_mcp.mcp_json_text(load_profile())
-    if mcp_text:
-        written.append(_write(os.path.join(root, eda_mcp.MCP_JSON_REL), mcp_text))
+    # P4 起不生成 .mcp.json：开源观察面不注册 MCP 服务（方案 §9 P5 才按需接入）。
     return written

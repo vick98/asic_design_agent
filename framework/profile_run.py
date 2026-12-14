@@ -7,6 +7,8 @@ import datetime
 import fcntl
 import hashlib
 import importlib.util
+import inspect
+import uuid
 import json
 import os
 import re
@@ -34,7 +36,18 @@ def _validated_defines(req):
         if not DEFINE_RE.match(item):
             raise ValueError(
                 "--define 只接受标识符或 标识符=值（值不含空白与 shell 元字符）：%r" % item)
-    return defines
+    # R1a：请求宏一次解析为“宏名 → 原始赋值”。同名重复时，同值收敛为一条；
+    # 异值明确报错，避免同一条编译命令同时携带冲突宏（宏名用 split("=",1)[0]）。
+    effective = {}
+    for item in defines:
+        name = item.split("=", 1)[0]
+        previous = effective.get(name)
+        if previous is not None and previous != item:
+            raise ValueError(
+                "同名 --define 冲突：%s（%s 与 %s）；请只保留一个配置值"
+                % (name, previous, item))
+        effective[name] = item
+    return list(effective.values())
 
 
 def active_name():
@@ -80,6 +93,8 @@ def _load_state(sys_name):
 def judge(capability, checks, profile=None, sys_root="", state=None):
     """只根据结构化 checks 判定。厂商日志格式留在剖面 driver。"""
     checks = checks or {}
+    if checks.get("coverage_unsupported"):
+        return "error"
     if checks.get("wall_timeout") or checks.get("compile_error") or checks.get("compiler_error"):
         return "error"
     if capability == "sim":
@@ -88,6 +103,13 @@ def judge(capability, checks, profile=None, sys_root="", state=None):
         if checks.get("compile_only"):
             # 只编译的仿真没有 RESULT 行，判据就是编译过没过。
             return "pass"
+        # 逐例调度（§6.2）：漏例/重复例/多跑不能 PASS，即使每条已跑的 RESULT 都是 PASS。
+        coverage = checks.get("case_coverage") or {}
+        if coverage and not coverage.get("ok"):
+            return "fail"
+        # wave=all 缺预期波形 = 产物不完整，不能静默成功（§6.5）。
+        if checks.get("wave_incomplete"):
+            return "error"
         if checks.get("seeds_failed") or checks.get("result_fail"):
             return "fail"
         if checks.get("result_pass"):
@@ -210,6 +232,31 @@ def _tc_all_cases(sys_name, module, scenario="sys"):
     return total
 
 
+def _case_coverage_expectation(req, checks):
+    """逐例调度的全量回归：预期清单由 tc.py 在运行前冻结（req["expected_cases"]）。
+
+    只核对首跑（attempt=primary）的执行多重集；重放不参与“跑全了”的计数。
+    """
+    expected = list(req.get("expected_cases") or [])
+    observed = [entry for entry in (checks.get("executed_cases") or [])
+                if (entry.get("attempt") or "primary") == "primary"]
+    if not expected:
+        return {}
+    from framework.gates import tc as tc_gates
+    coverage = tc_gates.check_case_coverage(expected, observed)
+    return {
+        "expected_results": len(expected),
+        "observed_cases": len(observed),
+        "cases_source": "cases",
+        "case_coverage": coverage,
+        "variants": sorted({str(entry.get("variant") or "base") for entry in expected}),
+        "full_regression": 1 if (coverage["ok"] and not checks.get("result_fail")
+                                 and not checks.get("sim_crash")
+                                 and not checks.get("wall_timeout")
+                                 and int(checks.get("seeds_failed") or 0) == 0) else 0,
+    }
+
+
 def _regression_expectation(sys_name, module, req, checks):
     """行 10 的全量回归口径：用例覆盖证据要等于 tc_all 枚举用例数 × seed 数。
 
@@ -221,6 +268,10 @@ def _regression_expectation(sys_name, module, req, checks):
     if not seeds:
         seeds = [req.get("seed") or ""]
     out = {"seeds": len(seeds)}
+    coverage = _case_coverage_expectation(req, checks) if req.get("expected_cases") else {}
+    if coverage:
+        out.update(coverage)
+        return out
     if not sys_name:
         return out
     cases = _tc_all_cases(sys_name, module, req.get("scenario") or "sys")
@@ -433,9 +484,9 @@ class Transport:
         del sync
         return script
 
-    def waves(self, wave):
+    def waves(self, wave, log=""):
         """这次仿真写出的波形路径；执行不落本机工作目录时为空。"""
-        del wave
+        del wave, log
         return []
 
 
@@ -468,7 +519,8 @@ class SshTransport(Transport):
         line = "" if not sync else self.driver.rsync_line(self.profile) + "\n"
         return line + script
 
-    def waves(self, wave):
+    def waves(self, wave, log=""):
+        del log
         return _remote_waves(self.profile, self.scenario, self.sys_name,
                              self.module, wave)
 
@@ -480,6 +532,24 @@ class LocalTransport(Transport):
 
     def sync(self):
         return True
+
+    def waves(self, wave, log=""):
+        """本机通道从本次运行日志的 `WAVE ... path=<相对路径>` 行取真实波形（§6.4）。
+
+        不再靠固定文件名猜；路径已经由驱动按 module/variant/case/seed 生成。
+        没有这些行（旧剖面/off/compile_only）时返回空。
+        """
+        del wave
+        paths = []
+        for line in (log or "").splitlines():
+            if not line.startswith("WAVE "):
+                continue
+            fields = dict(item.split("=", 1) for item in line[len("WAVE "):].split()
+                          if "=" in item)
+            path = str(fields.get("path") or "").strip()
+            if path and path not in paths:
+                paths.append(path)
+        return paths
 
     def execute(self, script, wall=0):
         """在本机跑脚本；wall 是墙钟上限，超时按远端 timeout 的口径回 124。"""
@@ -521,27 +591,109 @@ def _open_transport(profile, driver, sys_name, capability, scenario, module, sco
 
 
 def _remote_waves(profile, scenario, sys_name, module, wave):
-    """这次仿真写出的远端波形路径列表（运行记录的 `waves` 字段）。
+    """P4 起只支持本地波形：远端波形列表恒为空（旧 SSH/商业链已删除）。"""
+    del profile, scenario, sys_name, module, wave
+    return []
 
-    波形由 TB 的 TB_DUMP_TAG 落在远端工作目录（与 dbg 用的 eda_mcp.workdir
-    同一口径），远端列一次 `*.fsdb`（或 `*.vcd`）。pull 的排除表里有
-    `*.fsdb`/`*.vcd`，波形不回拉，所以这里只有远端路径、没有本地路径；
-    dbg 读波形时按路径精确匹配这条运行记录判新鲜度。
-    列不出（wave=off、没有 --sys、远端目录里没有波形或 ssh 失败）返回 []。
+
+def _allowed_wave_roots(root, scenario, sys_name, module):
+    """本地波形允许落点的 work 目录（§6.4：拒绝绝对路径、目录逃逸、越界软链）。"""
+    roots = []
+    if scenario == "pubip" and module:
+        roots.append(os.path.join(root, "pub_code", "work"))
+    if sys_name:
+        roots.append(os.path.join(root, sys_name, "work"))
+    return [os.path.realpath(os.path.abspath(item)) for item in roots]
+
+
+def _local_wave_manifest(root, scenario, sys_name, module, entries, wave_format):
+    """校验驱动报的波形路径，生成 wave_manifest（waves 列表由它派生，不维护两个来源）。
+
+    拒绝：绝对路径、空路径、work 目录外（含软链逃逸）、不存在、空文件、后缀与声明格式不符。
+    返回 (manifest, problems)。"""
+    allowed = _allowed_wave_roots(root, scenario, sys_name, module)
+    suffix = {"fst": ".fst", "vcd": ".vcd", "fsdb": ".fsdb"}.get(wave_format, "")
+    manifest, problems = [], []
+    for entry in entries or ():
+        rel = str(entry.get("path") or "").strip()
+        if not rel:
+            problems.append("空波形路径（case=%s）" % entry.get("case"))
+            continue
+        if os.path.isabs(rel):
+            problems.append("拒绝绝对路径 %s" % rel)
+            continue
+        full = os.path.join(os.path.abspath(root), rel)
+        real = os.path.realpath(full)
+        if not any(real == item or real.startswith(item + os.sep) for item in allowed):
+            problems.append("越界路径 %s（不在允许的 work 目录内）" % rel)
+            continue
+        if not os.path.isfile(real):
+            problems.append("波形不存在 %s" % rel)
+            continue
+        size = os.path.getsize(real)
+        if size <= 0:
+            problems.append("空波形 %s" % rel)
+            continue
+        if suffix and not real.endswith(suffix):
+            problems.append("格式不符 %s（声明 %s，后缀应为 %s）" % (rel, wave_format, suffix))
+            continue
+        manifest.append({
+            "path": os.path.relpath(real, os.path.realpath(os.path.abspath(root))).replace(os.sep, "/"),
+            "module": entry.get("module") or module,
+            "variant": entry.get("variant") or "base",
+            "case": entry.get("case") or "",
+            "seed": str(entry.get("seed") or ""),
+            "attempt": entry.get("attempt") or "primary",
+            "format": wave_format,
+            "tag": entry.get("tag") or "wave",
+            "size": size,
+            "mtime_ns": os.stat(real).st_mtime_ns,
+        })
+    return manifest, problems
+
+
+def _replay_verdicts(primary_failed, replay_entries):
+    """on-fail 重放结论（§6.2）：原 FAIL 永不改写；只标注重放结果。
+
+    R2b：复现判定只认稳定失败签名（用例身份 + 检查点摘要），失败次数、
+    可变路径、时间戳都不参与等价。签名不足或不同 -> inconclusive。
     """
-    if wave not in ("fsdb", "vcd"):
-        return []
-    if not sys_name and not (scenario == "pubip" and module):
-        return []
-    from framework import eda_mcp
-    suffix = ".fsdb" if wave == "fsdb" else ".vcd"
-    wd = eda_mcp.workdir(profile, scenario, sys_name or "", module or "")
-    argv = eda_mcp.ssh_argv(profile, "ls -1 %s/*%s 2>/dev/null" % (shlex.quote(wd), suffix))
-    proc = subprocess.run(argv, capture_output=True, text=True, errors="replace")
-    if proc.returncode != 0:
-        return []
-    return sorted(line.strip() for line in (proc.stdout or "").splitlines()
-                  if line.strip().endswith(suffix))
+    replay = {(entry.get("variant") or "base", entry.get("case") or "",
+              str(entry.get("seed") or "")): entry for entry in replay_entries or ()}
+    out = []
+    for item in primary_failed or ():
+        key = (item.get("variant") or "base", item.get("case") or "",
+               str(item.get("seed") or ""))
+        rep = replay.get(key)
+        primary_sig = item.get("failure_signature") or {}
+        replay_sig = (rep or {}).get("failure_signature") or {}
+        primary_digest = primary_sig.get("digest") or ""
+        replay_digest = replay_sig.get("digest") or ""
+        if rep is None:
+            status = "replay_error"
+        elif rep.get("result") == "PASS":
+            status = "not_reproduced"
+        elif rep.get("result") != "FAIL":
+            status = "replay_error"
+        elif not primary_digest or not replay_digest:
+            status = "inconclusive"
+        elif primary_digest == replay_digest:
+            status = "reproduced"
+        else:
+            status = "inconclusive"
+        out.append({
+            "module": item.get("module") or "",
+            "variant": item.get("variant") or "base",
+            "case": item.get("case") or "",
+            "seed": str(item.get("seed") or ""),
+            "primary_result": item.get("result") or "FAIL",
+            "replay_result": (rep or {}).get("result"),
+            "replay_log": (rep or {}).get("log") or "",
+            "primary_signature": primary_sig or None,
+            "replay_signature": replay_sig or None,
+            "status": status,
+        })
+    return out
 
 
 def run_sim(req):
@@ -551,27 +703,125 @@ def run_sim(req):
     drv = _driver(profile, "sim.py")
     if drv is None:
         return _result("sim", "unavailable", "剖面缺少 drivers/sim.py", profile)
+    if req.get("coverage") and not getattr(drv, "SUPPORTS_COVERAGE", True):
+        # R1d：OSS 入口显式拒绝，不生成可被误用的覆盖率标志或通过证据；阈值不变。
+        return _result(
+            "sim", "error",
+            "--coverage 暂不支持：剖面 %s 尚未适配覆盖率采集；不生成覆盖率标志或"
+            "通过证据，闸门阈值不变" % (profile.get("id") or "",), profile)
     scenario = req.get("scenario") or "sys"
     sys_name = req.get("sys") or ""
     module_name = req.get("module") or ""
     defines = _validated_defines(req)
     wall = req.get("wall") or 3600
-    script = drv.remote_script(
-        profile, scenario, sys_name, module_name,
-        req.get("wave") or "off", bool(req.get("coverage")), bool(req.get("compile_only")),
-        req.get("tc") or "", req.get("seed") or "", req.get("seeds") or [],
-        wall, req.get("timeout_us") or "", defines=defines,
-    )
+    wave = req.get("wave") or "off"
+    wave_format = req.get("wave_format") or "fst"
+    scheduler = bool(getattr(drv, "CASE_SCHEDULER", False))
+    seed_list = [str(item) for item in (req.get("seeds") or []) if str(item)]
+    seed = str(req.get("seed") or "")
+    selected = []
+    cases = None
+    if scheduler:
+        # 开源逐例调度（§6.1–6.2）：先冻结预期清单，再由驱动按变体分组、逐 case×seed 执行。
+        if wave not in ("off", "all", "on-fail"):
+            return _result("sim", "error", "未知 --wave %s" % wave, profile)
+        if wave_format not in ("fst", "vcd"):
+            return _result("sim", "error", "未知 --wave-format %s" % wave_format, profile)
+        if req.get("tc"):
+            return _result("sim", "error",
+                            "--tc 不再用于逐例调度：用例由 tc.py 枚举（P1a），"
+                            "用 --module/--define 选择变体", profile)
+        if not seed_list:
+            seed_list = [seed or "1"]
+            if not seed:
+                req["seed_defaulted"] = True
+        if getattr(drv, "REJECT_SEED_ZERO", False):
+            bad = [item for item in seed_list
+                   if not item.isdigit() or int(item) <= 0]
+            if bad:
+                return _result("sim", "error",
+                                "seed 必须是正整数（Verilator 拒绝 0 与自动随机）：%s"
+                                % "、".join(bad), profile)
+        from framework.gates import tc as tc_gates
+        from framework.state import sys_dir
+        if scenario == "pubip":
+            sys_root = os.path.join(project_root(), "pub_code")
+        else:
+            sys_root = sys_dir(project_root(), sys_name)
+        # R1b：系统级入口从 <sys>_tb.f 实际引用的平台解析 DUT，统一用于用例枚举、
+        # --top-module、执行身份与波形清单；找不到或无法唯一确定时报错，不猜。
+        # 系统场景身份（scenario/module）保留，不要求用户额外传 --module。
+        effective_module = module_name
+        only = None
+        if scenario == "sys" and not module_name:
+            try:
+                effective_module = tc_gates.sys_platform_dut(sys_root, sys_name)
+            except ValueError as exc:
+                return _result("sim", "error", str(exc), profile)
+            only = {effective_module}
+        manifest = tc_gates.case_manifest(sys_root, effective_module, only=only)
+        if not manifest.get("cases"):
+            return _result("sim", "error",
+                            "tc.py 枚举不到用例（module=%r）：检查 testbench/tc 的"
+                            " factory/tc_all" % module_name, profile)
+        selected = tc_gates.expected_cases(manifest, defines=defines,
+                                           seeds=seed_list)
+        if not selected:
+            return _result("sim", "error",
+                            "预期用例清单为空：--define 指定的变体没匹配到任何用例",
+                            profile)
+        cases = manifest["cases"]
+        req["expected_cases"] = [dict(zip(("module", "variant", "case", "seed"), row))
+                                for row in selected]
+        # R2a：运行前分配唯一运行目录（不预测 R 号）；编译清单、二进制、逐例日志、
+        # 波形与重放都绑定这一个 run_<id>/，后续运行不覆盖。
+        wave_id = "run_%s" % uuid.uuid4().hex[:12]
+        req["wave_id"] = wave_id
+        extras = {}
+        if "wave_id" in inspect.signature(drv.remote_script).parameters:
+            extras["wave_id"] = wave_id
+        script = drv.remote_script(
+            profile, scenario, sys_name, effective_module, wave,
+            bool(req.get("coverage")), bool(req.get("compile_only")), "",
+            seed_list[0], seed_list, wall, req.get("timeout_us") or "",
+            defines=defines, cases=cases, selected=selected,
+            wave_format=wave_format, **extras,
+        )
+    else:
+        # 旧剖面口径（example VCS 等）：保留 fsdb/vcd 两个值；新值映射到最接近的旧格式。
+        legacy_wave = wave
+        if wave in ("all", "on-fail"):
+            legacy_wave = "vcd" if wave_format == "vcd" else "fsdb"
+        if legacy_wave not in ("off", "fsdb", "vcd"):
+            return _result("sim", "error", "未知 --wave %s" % wave, profile)
+        script = drv.remote_script(
+            profile, scenario, sys_name, module_name, legacy_wave,
+            bool(req.get("coverage")), bool(req.get("compile_only")),
+            req.get("tc") or "", req.get("seed") or "", req.get("seeds") or [],
+            wall, req.get("timeout_us") or "", defines=defines,
+        )
     scope = {
         "scenario": scenario, "module": module_name,
         "tc": req.get("tc") or "",
         # 覆盖率记录要绑到带 --coverage 的那次仿真，标志得先记下来。
         "coverage": bool(req.get("coverage")),
         "compile_only": bool(req.get("compile_only")),
-        "seeds": [item for item in (req.get("seeds") or []) if item] or [req.get("seed") or ""],
+        "seeds": seed_list or [req.get("seed") or ""],
         # 变体宏进记录，闸门与复查能看到这次跑的是哪个变体。
         "defines": defines,
     }
+    if scheduler:
+        scope["wave"] = wave
+        scope["wave_format"] = wave_format
+        scope["cases_expected"] = len(selected)
+        scope["variants"] = sorted({row["variant"] for row in req["expected_cases"]})
+        scope["run_id"] = req.get("wave_id") or ""
+        if scenario == "sys" and not module_name:
+            # 记录里留下本次实际解析到的平台 DUT，身份字段仍是系统场景本身。
+            scope["sys_platform"] = effective_module
+        if req.get("seed_defaulted"):
+            # 未指定 seed 时首跑前确定实际值（§6.3），记录里能查到用的是哪个。
+            scope["seed_source"] = "default"
     transport, error = _open_transport(profile, drv, sys_name, "sim", scenario,
                                        module_name, scope)
     if error:
@@ -599,10 +849,7 @@ def run_sim(req):
         checks["compile_only"] = 1
     else:
         checks.update(_regression_expectation(sys_name, module_name, req, checks))
-    status = judge("sim", checks, profile, state=_load_state(sys_name))
-    note = _version_note(profile, "sim", checks)
-    # pubip 的日志与 pull 落 pub_code/work/<module>/，不写 <sys>/work/sim.log
-    # 盖掉子系统自己的仿真日志；日志名带 define，多变体互不覆盖。
+    # 日志落点：pubip 落 pub_code/work/<module>/，不盖子系统自己的 sim.log。
     if scenario == "pubip" and module_name:
         log_dir = os.path.join("pub_code", "work", module_name)
     else:
@@ -610,18 +857,86 @@ def run_sim(req):
     stem = "sim"
     if defines:
         stem += "_" + "_".join(item.replace("=", "_") for item in defines)
+    if scheduler and req.get("wave_id"):
+        # R2a：整次运行的日志也带运行标识，记录里的日志路径不会被下一轮同名覆盖。
+        stem += "_" + req["wave_id"]
+    replay_entries, replay_waves = [], []
+    if (scheduler and wave == "on-fail" and not req.get("compile_only")
+            and checks.get("result_fail") and getattr(drv, "REPLAY", False)):
+        # on-fail：首跑不 dump；只对明确 FAIL 用同一可执行文件、相同输入与 seed 再跑一次（§6.1）。
+        # R2b：只重放首跑结论为 FAIL 的用例；超时/缺日志/编译/进程错误不混入。
+        failed = [entry for entry in (checks.get("executed_cases") or [])
+                  if entry.get("result") == "FAIL"]
+        replay_extras = {}
+        if (req.get("wave_id") and
+                "wave_id" in inspect.signature(drv.replay_script).parameters):
+            replay_extras["wave_id"] = req["wave_id"]
+        replay_text = drv.replay_script(
+            profile, scenario, sys_name, effective_module, wave=wave,
+            wave_format=wave_format, failed=failed, wall=wall,
+            timeout_us=req.get("timeout_us") or "", **replay_extras,
+        )
+        rlog, _rrc, _rproducts, _rlock, replay_error = transport.run(
+            replay_text, wall, sync=False)
+        if replay_error:
+            checks["replay_error"] = replay_error
+            rchecks = {}
+        else:
+            rchecks = drv.parse("sim", rlog, "")
+        replay_entries = _replay_verdicts(failed, rchecks.get("replay_cases") or [])
+        replay_waves = rchecks.get("waves") or []
+        checks["replay_cases"] = replay_entries
+        if replay_entries and not replay_error:
+            replay_logs = _write_log(log_dir, stem + "_replay", rlog)
+            checks["replay_log"] = replay_logs
+    if scheduler and not req.get("compile_only") and wave != "off":
+        entries = list(checks.get("waves") or []) + list(replay_waves)
+        manifest_waves, problems = _local_wave_manifest(
+            project_root(), scenario, sys_name, effective_module, entries, wave_format)
+        # R2b：查询/波形列表要显式带重放状态；not_reproduced 不能当成首跑现场。
+        replay_status = {(item.get("variant") or "base", item.get("case") or "",
+                          str(item.get("seed") or "")): item.get("status")
+                         for item in (checks.get("replay_cases") or ())}
+        for entry in manifest_waves:
+            status = replay_status.get((entry.get("variant") or "base",
+                                        entry.get("case") or "",
+                                        str(entry.get("seed") or "")))
+            if status:
+                entry["replay_status"] = status
+        checks["wave_manifest"] = manifest_waves
+        if problems:
+            checks["wave_problems"] = problems
+        primary_expected = sum(1 for entry in checks.get("executed_cases") or []
+                               if entry.get("attempt") == "primary")
+        primary_waves = sum(1 for entry in manifest_waves
+                            if entry.get("attempt") == "primary")
+        if wave == "all" and primary_waves != primary_expected:
+            # all 缺预期文件 = 产物不完整，不能静默成功（§6.5）。
+            checks["wave_incomplete"] = 1
+    status = judge("sim", checks, profile, state=_load_state(sys_name))
+    note = _version_note(profile, "sim", checks)
+    if scheduler and req.get("seed_defaulted"):
+        note = "；".join(item for item in (note,
+                                       "未指定 seed，首跑前确定 seed=%s" % seed_list[0]) if item)
     log_rel = _write_log(log_dir, stem, log)
-    artifacts = sorted(set(products) | set(log_rel))
+    artifacts = sorted(set(products) | set(log_rel)
+                       | (set(checks["replay_log"]) if checks.get("replay_log") else set()))
     result = _result("sim", status, _conclusion("sim", status), profile, checks, artifacts, scope)
     _attach_output(result, log, log_rel)
     result["lock"] = lock
     result["inputs_digest_pre"] = pre
     if note:
         result["note"] = note
-    # 带波形跑的仿真把远端波形路径记进运行记录（compile_only 没有波形可列，
-    # 不列——否则会把目录里上次运行留下的旧波形错挂到这条记录上）。
-    if (req.get("wave") or "off") != "off" and not req.get("compile_only"):
-        result["waves"] = transport.waves(req.get("wave") or "off")
+    if scheduler:
+        manifest_waves = checks.get("wave_manifest") or []
+        if manifest_waves:
+            result["waves"] = [entry["path"] for entry in manifest_waves]
+            result["wave_manifest"] = manifest_waves
+        if checks.get("replay_cases"):
+            result["replay"] = checks["replay_cases"]
+    elif wave != "off" and not req.get("compile_only"):
+        # 旧剖面：远端波形路径用 SSH 列（本机通道 P1c 起走驱动上报）。
+        result["waves"] = transport.waves(wave)
     return result
 
 
@@ -1084,4 +1399,3 @@ def list_jobs(root, sys_name=""):
                 continue
     return sorted(jobs, key=lambda item: (item.get("created_at") or "",
                                           item.get("id") or ""), reverse=True)
-

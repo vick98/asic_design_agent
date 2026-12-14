@@ -107,9 +107,17 @@ class LecTests(unittest.TestCase):
         self.assertEqual(judge("lec", {}), "error")
 
     def test_driver_parse_and_script(self):
-        # 用当前激活剖面的 driver 验证：脚本含关键标记，parse 三态齐全。
-        from framework.profile_run import _driver, load_profile
-        profile = load_profile()
+        # 非默认商业 example 驱动：仅当仓库还保留该示例时验证（P4 默认入口是 oss_verilator）。
+        import yaml
+        from framework.tests.util import checkout_root
+        from framework.profile_run import _driver
+        base = os.path.join(checkout_root(), "framework", "tests", "data",
+                            "profiles", "example")
+        if not os.path.isfile(os.path.join(base, "drivers", "eda.py")):
+            self.skipTest("仓库未保留商业 example 驱动（P4 默认只提供开源剖面）")
+        with open(os.path.join(base, "profile.yaml"), encoding="utf-8") as fh:
+            profile = yaml.safe_load(fh)
+        profile["_dir"] = base
         drv = _driver(profile, "eda.py")
         script = drv.lec_script(profile, "demo", "alu", "mirror/pub_code/ref/alu_ref.sv")
         self.assertIn("miter -equiv", script)

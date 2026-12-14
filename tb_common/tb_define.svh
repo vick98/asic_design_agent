@@ -34,17 +34,31 @@
 // 默认值 "wave"，无需在 sim_top 中定义；
 // 自定义前缀时编译命令行 +define+TB_DUMP_TAG="<tag>" 覆盖（ifndef 保护，命令行定义优先）
 //
-// 波形格式由 TB_DUMP_FSDB 选择（编译命令行 +define+TB_DUMP_FSDB 启用）：
-//   未定义 → VCD，文件名 <TB_DUMP_TAG>_case<N>.vcd
-//   已定义 → FSDB，文件名 <TB_DUMP_TAG>_case<N>.fsdb（推荐，见 rules/tb.md 6.3）
-// FSDB 档需配合的编译参数（否则链接报 LTO 错误）：
-//   -debug_access+all -P $VERDI_HOME/share/PLI/VCS/LINUX64/novas.tab \
-//                       $VERDI_HOME/share/PLI/VCS/LINUX64/pli.a \
-//   -LDFLAGS "-no-pie -Wl,--no-as-needed -fno-lto"
+// 波形格式只支持 VCD/FST（开源剖面）：
+//   未定义 TB_DUMP_FST → VCD，文件名 <TB_DUMP_TAG>_case<N>.vcd
+//   定义 TB_DUMP_FST（Verilator --trace-fst）→ FST，扩展名 .fst
 `ifndef TB_DUMP_TAG
 `define TB_DUMP_TAG    "wave"
 `endif
 
+//----------- 随机种子播种适配（开源仿真器不执行商业 $srandom） ------------
+// 用法：sim_top 的用例启动 initial 里声明 `int seed;`，读 +SEED= 后写一行 `TB_SEED_INIT。
+// 商业工具（未定义 VERILATOR）：保留原 $srandom(seed) 语义。
+// 开源工具：RNG 由命令行 +verilator+seed+<n> 播种；TB 只打印实际 seed（+SEED= 与运行时值
+// 由驱动保证一致），同工具/同版本/同输入/同 seed 可复算（方案 §6.3）。
+// 注意：Verilator 拒绝 seed=0（Argument '+verilator+seed+' must be >0），调用方须显式取非零 seed。
+`ifdef VERILATOR
+`define TB_SEED_INIT \
+    if ($value$plusargs("SEED=%d", seed)) begin \
+        $display("TB_SEED seed=%0d (verilator runtime seed)", seed); \
+    end
+`else
+`define TB_SEED_INIT \
+    if ($value$plusargs("SEED=%d", seed)) begin \
+        $srandom(seed); \
+    end
+`endif
+ 
 //======================== 日志打印宏 =================================
 // 四级日志：ERROR(0)/WARN(1)/INFO(2)/DEBUG(3)，按 TB_LOG_LEVEL 过滤
 // 用法：`TB_INFO("case 1 done") 或 `TB_INFO($sformatf("value=%0d", val))
@@ -77,7 +91,7 @@
 //======================== 测试用例标记宏 =================================
 // 每个用例进入/结束必须打印时间标记（见 rules/tb.md 6.2 节），并可用 DEBUG_CODE_EN
 // 控制按用例切换波形文件
-// 注意：宏体中的 `ifdef DEBUG_CODE_EN / `ifdef TB_DUMP_FSDB 在宏定义处求值（IEEE 1800 标准行为），
+// 注意：宏体中的 `ifdef DEBUG_CODE_EN 在宏定义处求值（IEEE 1800 标准行为），
 //       因此启用调试波形切换时，需在编译命令行传入 +define+DEBUG_CODE_EN
 //       （TB_DUMP_TAG 未定义时使用默认 "wave"，可用 +define+TB_DUMP_TAG="<tag>" 覆盖）
 
@@ -85,34 +99,25 @@
 // 用法：`TB_CASE_BEGIN("TC1: basic test")
 //       `TB_CASE_BEGIN($sformatf("TC%0d: test", i))   // 参数化用例名
 // DEBUG_CODE_EN 开启时按用例切换波形文件（g_case_cnt 递增，文件名 <TB_DUMP_TAG>_case<N>.<ext>）
-// 切换序列：关闭 dump → 切文件 → 开启 dump，具体调用按波形格式分档：
-//   VCD （未定义 TB_DUMP_FSDB）：$dumpoff     → $dumpfile          → $dumpvars()    → $dumpon
-//   FSDB（定义   TB_DUMP_FSDB）：$fsdbDumpoff → $fsdbDumpfile / $fsdbSwitchDumpfile
-//                                              → $fsdbDumpvars() → $fsdbDumpon
+// 切换序列：关闭 dump → 切文件 → 开启 dump（VCD/FST 同一组系统任务）：
+//   VCD （未定义 TB_DUMP_FST）：$dumpoff     → $dumpfile → $dumpvars() → $dumpon
+//   FST （定义 TB_DUMP_FST，Verilator --trace-fst）：同上，扩展名 .fst
+// 运行时开关（方案 §6.1/§6.4）：+DUMP=0 跳过整个 dump 块（on-fail 重放用同一可执行文件、
+// 只改这个开关，不重新编译）；+WAVE_FILE=<前缀> 让文件名为 <前缀>.<ext>（驱动按
+// module/variant/case/seed 给唯一前缀），缺省仍为 <TB_DUMP_TAG>_case<N>.<ext>。
 // 说明：
-//   1. $dumpvars() / $fsdbDumpvars() 无参形式均表示「记录全部信号」，不可省略
-//      （VCS 2017.03 实测：未调用时 $dumpfile 不创建文件）
-//   2. FSDB 档首次必须用 $fsdbDumpfile、后续用 $fsdbSwitchDumpfile
-//      （实测 $fsdbSwitchDumpfile 不能作为首次调用，否则第一个文件不生成），故按 g_case_cnt==1 分支
+//   1. $dumpvars() 无参形式表示「记录全部信号」，不可省略
+//      （旧商业工具实测：未调用时 $dumpfile 不创建文件）
 `define TB_CASE_BEGIN(tc_name) \
     $display("INFO: %t - [CASE_START] %s", $time, tc_name); \
 `ifdef DEBUG_CODE_EN \
     tb_pkg::g_case_cnt = tb_pkg::g_case_cnt + 1; \
-`ifdef TB_DUMP_FSDB \
-    $fsdbDumpoff; \
-    if (tb_pkg::g_case_cnt == 1) begin \
-        $fsdbDumpfile($sformatf("%s_case%0d.fsdb", `TB_DUMP_TAG, tb_pkg::g_case_cnt)); \
-    end else begin \
-        $fsdbSwitchDumpfile($sformatf("%s_case%0d.fsdb", `TB_DUMP_TAG, tb_pkg::g_case_cnt)); \
+    if (tb_pkg::tb_dump_on()) begin \
+        $dumpoff; \
+        $dumpfile(tb_pkg::tb_dump_path(`TB_DUMP_TAG, tb_pkg::g_case_cnt)); \
+        $dumpvars(); \
+        $dumpon; \
     end \
-    $fsdbDumpvars(); \
-    $fsdbDumpon; \
-`else \
-    $dumpoff; \
-    $dumpfile($sformatf("%s_case%0d.vcd", `TB_DUMP_TAG, tb_pkg::g_case_cnt)); \
-    $dumpvars(); \
-    $dumpon; \
-`endif \
 `endif
 
 //----------- 用例结束标记 ------------

@@ -1,248 +1,219 @@
-"""N 份 FSDB 波形的首分歧定位。
+# 作者：vick 邮箱：ykun@yk9811.com
 
-回归调试的第一入口：给同一设计的多份波形（典型是 pass/fail 两份），找出
-**第一个不再一致的时刻**与**最早分歧的信号**——最早分歧者才是嫌疑人，
-其后的差异多半是下游传染。
+"""N 份波形的首分歧定位（本地 WaveSource，FST/VCD）。
+
+回归调试第一入口：给同一设计的多份波形（典型是 pass/fail 两份），找出第一个
+不再一致的时刻与最早分歧的信号——最早分歧者才是嫌疑人。
 
 口径：
-
-* **信号对齐**：默认以第一份文件的信号表为准（可加 filter 通配/显式 signals）；
-  某信号在 ≥2 份文件里存在即参与比较，缺失的文件在该信号上记 null。
-* **值比较**：按 4 值位串字面比较（x/z 参与比较，x≠1；两份都 x 视为一致），
-  实数按数值比较。编码口径不同的文件（不同仿真器版本）可能整片"假分歧"，
-  结果里以 ``value_encoding_note`` 提示。
-* **时钟对齐采样**（可选 ``clock``）：只在时钟上升沿比较，滤掉沿间毛刺与
-  非采样时刻的传输延迟差；不给 clock 则按事件时刻全量比较。
-* **分歧簇**（>2 份时）：在首分歧时刻，按"各文件的值"把文件分成几簇
-  （如 3 份一致 + 1 份独走 → 嫌疑在那 1 份的激励；2-2 分裂 → 配置差异）。
-
-分歧信号可直接接 ``npi trace``（驱动链）与 ``dbg trace``（带值回溯）做因果回溯。
+- 信号对齐：默认以第一份文件的信号表为准；某信号在 >=2 份文件里存在才参与，
+  缺失/位宽不符/无公共窗口一律报不可比较，绝不返回“相同”；
+- 值比较：四值位串字面比较（x/z 参与，两个 x 视为一致），实数按数值；
+- 时间：先按各文件 timescale 归一到公共最小单位，不能无损失归一则显式报错；
+- 时钟模式：先核对各文件公共窗口内沿序列，不一致报首个失配沿；一致才在该沿比较。
 """
-
-from __future__ import annotations
 
 import fnmatch
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from .fsdb import Fsdb
+__all__ = ["compare_sources"]
 
-__all__ = ["first_divergence"]
-
-_MAX_SIGNALS_DEFAULT = 512
-_MAX_REPORT_DEFAULT = 50
-
-
-def _norm(raw: Optional[str]) -> Tuple[str, object]:
-    """把 fsdbq 原始值归一成可比较的键：("b", bits) 或 ("r", float) 或 ("n", None)。"""
+def _norm_value(raw):
     if raw is None:
         return ("n", None)
-    s = str(raw).strip().lower()
-    if not s:
-        return ("n", None)
-    if s[0] == "r":
+    text = str(raw).strip().lower()
+    if text.startswith("r"):
         try:
-            return ("r", float(s[1:]))
+            return ("r", round(float(text[1:]), 12))
         except ValueError:
-            return ("b", s)
-    if s[0] == "b":
-        return ("b", s[1:].replace("_", ""))
-    if set(s) <= set("01xz"):
-        return ("b", s)
-    try:
-        return ("r", float(s))
-    except ValueError:
-        return ("b", s)
+            return ("b", text)
+    if text.startswith("b"):
+        return ("b", text[1:].replace("_", ""))
+    return ("b", text)
 
 
-def _first_diff(changes_per_file: List[Optional[List[Tuple[int, str]]]],
-                times: List[int]) -> Optional[int]:
-    """在合并事件时刻序列上找第一份"值不一致"的时刻。
+def _value_at(changes, tick, sample="post"):
+    """取采样值：post=<= tick 最近值；pre=严格早于 tick 的最近值（沿前快照）。"""
+    best = None
+    for time, value in changes:
+        if (time <= tick if sample == "post" else time < tick):
+            best = value
+        else:
+            break
+    return best
 
-    changes_per_file[i] 为第 i 份文件该信号的值变序列（None = 该文件没有此信号）。
+
+def compare_sources(sources, signals=None, signal_filter=None, clock=None,
+                    start=None, end=None, max_report=50,
+                    edge="posedge", sample="post"):
+    """N 份 WaveSource 的首分歧（方案 §7.5）；时间单位先归一，不返回“相同”当不可比。
+
+    返回 status=ok/not_comparable；not_comparable 带 reason 与 detail。
+    - 信号缺失、位宽不符、无公共时间范围 → not_comparable，不返回“相同”；
+    - 时钟模式先核对各文件沿序列，不一致报 first_mismatch_edge；
+    - 所有文件时间先按 timescale 归一到公共最小单位，不能无精度损失归一则报错。
     """
-    ptrs = [0] * len(changes_per_file)
+    if len(sources) < 2:
+        return {"status": "not_comparable", "reason": "need_two_files",
+                "detail": "至少需要两份波形"}
+    labels = [getattr(src, "path", getattr(src, "format", "?")) for src in sources]
+    scales = [src.timescale for src in sources]
+    target_fs = min(scale.tick_fs for scale in scales)
+    factors = []
+    for scale in scales:
+        if (scale.tick_fs / target_fs).denominator != 1:
+            return {"status": "not_comparable", "reason": "time_unit_not_convertible",
+                    "detail": "时间单位无法无精度损失归一：%s" % scale.label()}
+        factors.append(int(scale.tick_fs / target_fs))
 
-    def value_at(i: int, t: int) -> Optional[str]:
-        ch = changes_per_file[i]
-        if ch is None:
-            return None
-        best = None
-        lo, hi = 0, len(ch) - 1
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            if ch[mid][0] <= t:
-                best = ch[mid][1]
-                lo = mid + 1
-            else:
-                hi = mid - 1
-        return best  # 无种子值 → None → 归一为 ("n", None)
-
-    for t in times:
-        vals = [value_at(i, t) for i in range(len(changes_per_file))]
-        keys = [_norm(v) for v in vals]
-        first = keys[0]
-        if any(k != first for k in keys[1:]):
-            return t
-    return None
-
-
-def _events_of(changes_per_file) -> List[int]:
-    times = set()
-    for ch in changes_per_file:
-        if ch:
-            times.update(t for t, _v in ch)
-    return sorted(times)
-
-
-def _clock_edges(fs: Fsdb, clock: str, after: int, before: int) -> List[int]:
-    res = fs.wave([clock], clock=clock, clock_pattern=clock, t0=after, t1=before, max_changes=0)
-    return sorted(set(res.rising or []))
-
-
-def first_divergence(
-    paths: Sequence[str],
-    signals: Optional[Sequence[str]] = None,
-    signal_filter: Optional[str] = None,
-    after: int = 0,
-    before: Optional[int] = None,
-    clock: Optional[str] = None,
-    max_signals: int = _MAX_SIGNALS_DEFAULT,
-    max_report: int = _MAX_REPORT_DEFAULT,
-    fsdbq: Optional[str] = None,
-) -> dict:
-    """比较 2..N 份 FSDB，返回首分歧时刻与按分歧时间排序的信号。
-
-    **时间对齐口径**：回归里同一用例的多份波形各占自己的绝对时间窗
-    （按用例接续落盘），所以先把每份波形按**自身 min_time** 平移到相对
-    时间轴再比较；``after``/``before`` 是相对量（相对各自波形起点）。
-    """
-    paths = [str(p) for p in paths]
-    if len(paths) < 2:
-        return {"status": "error", "error_type": "need_two_files",
-                "error": "至少要给两份 FSDB（pass/fail 或同设计多份运行）"}
-    try:
-        files = [Fsdb(p, fsdbq=fsdbq) for p in paths]
-    except Exception as exc:  # noqa: BLE001
-        return {"status": "error", "error_type": "open_failed", "error": str(exc)}
-    # 各文件自身的起点：绝对时间 → 相对时间（t - min_i）
-    mins: List[int] = []
-    for fs in files:
-        try:
-            lo, _hi = fs.time_range()
-        except Exception:  # noqa: BLE001
-            lo = 0
-        mins.append(int(lo or 0))
-
-    # 信号清单：显式 > 通配 > 第一份文件全量（截断）
+    first = sources[0]
+    base = first.signals()
     if signals:
-        candidates = [str(s) for s in signals]
+        candidates = [name for name in signals]
     else:
-        base = files[0].signals()
-        candidates = [s.hier for s in base]
-        if signal_filter:
-            pat = signal_filter if any(c in signal_filter for c in "*?[") else "*%s*" % signal_filter
-            candidates = [s for s in candidates
-                          if fnmatch.fnmatch(s, pat) or fnmatch.fnmatch(s.rsplit(".", 1)[-1], pat)]
-        if len(candidates) > max_signals:
-            candidates = sorted(candidates)[:max_signals]
+        candidates = [sig.hier for sig in base]
+    if signal_filter:
+        import fnmatch
+        pat = signal_filter if any(ch in signal_filter for ch in "*?[") else "*%s*" % signal_filter
+        candidates = [name for name in candidates
+                      if fnmatch.fnmatch(name, pat)
+                      or fnmatch.fnmatch(name.rsplit(".", 1)[-1], pat)]
     if clock and clock not in candidates:
         candidates = [clock] + candidates
+    if not candidates:
+        return {"status": "not_comparable", "reason": "no_signals",
+                "detail": "没有可比较的信号（filter/signals 为空）"}
 
-    # 每份文件**一次** fsdbq 调用取全部候选信号（512 信号 × N 文件也不爆进程数）；
-    # 取数窗口按各文件绝对时间换算（min_i + after .. min_i + before），取回后平移到相对轴
-    changes_by_file: List[Dict[str, List[Tuple[int, str]]]] = []
-    for i, fs in enumerate(files):
-        t0 = mins[i] + max(0, int(after))
-        t1 = (mins[i] + int(before)) if before is not None else None
-        try:
-            res = fs.wave(list(candidates), clock="none", t0=t0, t1=t1, max_changes=0)
-        except Exception:  # noqa: BLE001
-            res = None
-        cmap: Dict[str, List[Tuple[int, str]]] = {}
-        if res is not None:
-            for ws in res.signals:
-                if ws.found:
-                    cmap[ws.requested] = [(t - mins[i], v) for (t, v) in ws.changes]
-        changes_by_file.append(cmap)
+    for name in candidates:
+        present = []
+        widths = set()
+        for index, src in enumerate(sources):
+            hit = None
+            for sig in src.signals():
+                if sig.hier == name:
+                    hit = sig
+                    break
+            present.append(hit is not None)
+            if hit is not None:
+                widths.add(hit.width)
+        if not all(present):
+            missing_in = labels[present.index(False)] if False in present else "?"
+            return {"status": "not_comparable", "reason": "signal_missing",
+                    "detail": "信号 %s 不在 %s 里" % (name, missing_in)}
+        if len(widths) > 1:
+            return {"status": "not_comparable", "reason": "width_mismatch",
+                    "detail": "信号 %s 位宽不一致：%s" % (name, sorted(widths))}
 
+    starts = [src.info().get("start_time") for src in sources]
+    ends = [src.info().get("end_time") for src in sources]
+    if any(item is None for item in starts) or any(item is None for item in ends):
+        return {"status": "not_comparable", "reason": "no_time_bounds",
+                "detail": "无法取得公共时间范围"}
+    common_start = max(int(start) * factor for start, factor in zip(starts, factors))
+    common_end = min((int(item) + 1) * factor for item, factor in zip(ends, factors))
+    if start is not None:
+        common_start = max(common_start, int(start))
+    if end is not None:
+        common_end = min(common_end, int(end))
+    if common_end <= common_start:
+        return {"status": "not_comparable", "reason": "no_common_window",
+                "detail": "没有公共时间范围（[%s, %s)）" % (common_start, common_end)}
+
+    changes_by_file = {}
+    for index, src in enumerate(sources):
+        for name in candidates:
+            wave = src.wave([name], 0, None)[0]
+            changes_by_file.setdefault(name, []).append(
+                [(tick * factors[index], value) for tick, value in wave.changes])
+
+    edges = None
+    if clock:
+        edge_sets = []
+        if edge not in ("posedge", "negedge"):
+            return {"status": "not_comparable", "reason": "bad_edge",
+                    "detail": "diff 时钟沿方向只能是 posedge/negedge：%r" % edge}
+        for index, src in enumerate(sources):
+            wave = src.wave([clock], 0, None)[0]
+            from .sampling import find_edges
+            # 先归一到公共时间基准，再严格按 [start,end) 过滤：find_edges 的窗口
+            # 用整数 native tick，窗口边界不是 factor 整数倍时会带进窗口外的沿。
+            normalized = [tick * factors[index] for tick, _pre, _post in
+                          find_edges(wave.changes, common_start // factors[index],
+                                     (common_end // factors[index]) + 1, edge)]
+            edge_sets.append([tick for tick in normalized
+                              if common_start <= tick < common_end])
+        edges = edge_sets[0]
+        for index, other in enumerate(edge_sets[1:], 1):
+            mismatch = None
+            for tick, compare_tick in zip(edges, other):
+                if tick != compare_tick:
+                    mismatch = (tick, compare_tick)
+                    break
+            if mismatch is None and len(edges) != len(other):
+                mismatch = (edges[min(len(edges), len(other)):][:1] or [None])[0], \
+                    (other[min(len(edges), len(other)):][:1] or [None])[0]
+            if mismatch is not None:
+                return {"status": "not_comparable", "reason": "clock_edge_mismatch",
+                        "first_mismatch_edge": mismatch,
+                        "detail": "时钟沿序列不一致：%s vs %s" % (labels[0], labels[index])}
+        # 时钟模式：公共窗口内没有任何有效沿时没有可比点，必须显式报未比较，
+        # 不能因为“没有找到分歧”就返回相同。
+        if not edges:
+            return {"status": "not_comparable", "reason": "no_valid_edges",
+                    "detail": "公共窗口 [%s, %s) 内没有有效 %s 沿，未比较"
+                              % (common_start, common_end, edge)}
+
+    if edges is not None:
+        times = edges
+    else:
+        # 事件模式：公共窗口起点的 post 值也要纳入比较（此前没有跳变就漏比）。
+        # 显式窗口是 [start,end)：起点纳入，end 及其后事件排除。
+        times = sorted({common_start} | {
+            tick for items in changes_by_file.values() for per in items
+            for tick, _v in per if common_start <= tick < common_end})
+
+    rows = []
     compared = 0
     skipped = 0
-    rows: List[dict] = []
-    edges: List[int] = []
-    if clock:
-        edges = [t - mins[0] for t in _clock_edges(files[0], clock,
-                                                   mins[0] + max(0, int(after)),
-                                                   (mins[0] + int(before)) if before is not None else None)]
-    for hier in candidates:
-        changes_per_file = [cmap.get(hier) for cmap in changes_by_file]
-        have = sum(1 for ch in changes_per_file if ch is not None)
-        if have < 2:
-            skipped += 1
-            continue
+    for name in candidates:
+        per_file = changes_by_file[name]
         compared += 1
-        times = edges if clock else _events_of(changes_per_file)
-        t_diff = _first_diff(changes_per_file, times)
-        if t_diff is None:
+        first_diff = None
+        for tick in times:
+            keys = [_norm_value(_value_at(per_file[index], tick, sample))
+                    for index in range(len(sources))]
+            if len(set(keys)) > 1:
+                first_diff = tick
+                break
+        if first_diff is None:
             continue
-        # 取首分歧时刻各文件的值（给证据）
-        vals: List[Optional[str]] = []
-        for ch in changes_per_file:
-            if ch is None:
-                vals.append(None)
-                continue
-            best = None
-            for (t, v) in ch:
-                if t <= t_diff:
-                    best = v
-                else:
-                    break
-            vals.append(best)
-        rows.append({"hier": hier, "time": t_diff, "values": vals})
-
-    if not rows:
-        return {
-            "status": "ok",
-            "files": [f.path for f in files],
-            "window": {"after": after, "before": before},
-            "clock": clock,
-            "compared": compared,
-            "skipped": skipped,
-            "first_divergence": None,
-            "signals": [],
-            "note": "没有发现分歧（或信号不在 ≥2 份文件里）",
-        }
-    rows.sort(key=lambda r: r["time"])
-    first_t = rows[0]["time"]
-
-    out_rows = rows[:max_report]
-
-    # 分歧簇：>2 份文件时，按首分歧时刻的值把文件分组（取首分歧信号）
+        values = [_value_at(per_file[index], first_diff, sample)
+                  for index in range(len(sources))]
+        rows.append({"hier": name, "time": first_diff, "values": values})
+    rows.sort(key=lambda row: row["time"])
     groups = None
-    if len(paths) > 2:
+    if rows and len(sources) > 2:
         top = rows[0]
-        clusters: Dict[object, List[int]] = {}
-        for i, v in enumerate(top["values"]):
-            clusters.setdefault(_norm(v), []).append(i)
+        clusters = {}
+        for index, value in enumerate(top["values"]):
+            clusters.setdefault(_norm_value(value), []).append(index)
         if len(clusters) > 1:
-            groups = {
-                "signal": top["hier"],
-                "time": top["time"],
-                "clusters": [
-                    {"files": idxs, "value": top["values"][idxs[0]]}
-                    for idxs in clusters.values()
-                ],
-            }
-
+            groups = {"signal": top["hier"], "time": top["time"],
+                      "clusters": [{"files": idx, "value": top["values"][idx[0]]}
+                                   for idx in clusters.values()]}
     return {
         "status": "ok",
-        "files": [f.path for f in files],
-        "window": {"after": after, "before": before},
+        "files": labels,
+        "window": {"start": common_start, "end": common_end},
         "clock": clock,
+        "edge": edge if clock else None,
+        "sample": sample if clock else None,
         "compared": compared,
         "skipped": skipped,
-        "first_divergence": first_t,
+        "first_divergence": rows[0]["time"] if rows else None,
         "diverging_signals": len(rows),
-        "signals": out_rows,
+        "signals": rows[:max_report],
         "truncated_report": len(rows) > max_report,
         "groups": groups,
     }
+

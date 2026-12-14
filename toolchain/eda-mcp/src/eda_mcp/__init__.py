@@ -1,7 +1,7 @@
-"""eda-mcp —— EDA 工具链的 MCP 服务。
+"""eda-mcp —— 开源波形观察面（FST/VCD + WaveDrom）。
 
-独立包：不依赖工作区内的任何路径，可迁移到任意 EDA 服务器。
-核心波形通路（FFR/FSDB）只依赖包内编译的 ``fsdbq`` 与 Python 3 标准库。
+独立包：不依赖工作区内任何路径。读取后端是 pywellen；不提供 MCP 服务、
+商业仿真器/数据库读取层或 SSH 远端调用。
 """
 
 __version__ = "0.1.0"

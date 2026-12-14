@@ -345,6 +345,13 @@ def record_run(root, name, result):
             # profile_run 放进结果）；dbg 按它精确匹配产生波形的运行记录，
             # 旧记录没有这个字段时 dbg 退回按最近同场景运行推断。
             **({"waves": list(result["waves"])} if result.get("waves") is not None else {}),
+            # 波形清单（§6.5）：path/format/case/seed/attempt/size/mtime 的同一份来源，
+            # waves 列表必须由它派生；旧记录没有这个字段时 dbg 只列元信息。
+            **({"wave_manifest": list(result["wave_manifest"])}
+               if result.get("wave_manifest") is not None else {}),
+            # on-fail 重放结论（not_reproduced/reproduced/inconclusive/replay_error）；
+            # 首跑结果不改写，重放单独存日志，不参与首跑计数。
+            **({"replay": list(result["replay"])} if result.get("replay") is not None else {}),
         })
         record_event(state, "运行记录", obj=rid,
                      evidence="%s %s" % (capability, status))

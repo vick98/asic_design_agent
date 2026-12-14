@@ -47,41 +47,23 @@ class ToolTests(RepoTest):
     def test_doctor_without_ssh(self):
         env = os.environ.copy()
         env["ADF_ROOT"] = self.root
+        env["PYTHONPATH"] = os.path.join(checkout_root(), "work", "deps")
         proc = subprocess.run(
             [sys.executable, os.path.join(checkout_root(), "script", "framework.py"), "doctor"],
             env=env, capture_output=True, text=True,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("通过", proc.stdout)
-        self.assertIn("跳过 ssh", proc.stdout)
+        self.assertIn("通过 Python", proc.stdout)
+        self.assertIn("结论：通过", proc.stdout)
+        self.assertNotIn("ssh", proc.stdout.lower())
 
-    def test_doctor_ssh_failure_is_diagnosable(self):
-        """ssh 失败时必须给出别名、退出码与 stderr，不能只写“失败 ssh”。"""
+    def test_doctor_is_local_only(self):
+        """P4：doctor 只检查本地开源依赖，不再有 ssh/mcp 分支。"""
         import framework.doctor as doctor
-        calls = {}
-
-        class FakeProc:
-            returncode = 255
-            stdout = ""
-            stderr = "ssh: connect to host eda.example port 22: Operation timed out\n"
-
-        def fake_run(argv, **kwargs):
-            calls["argv"] = argv
-            return FakeProc()
-
-        import subprocess
-        original = subprocess.run
-        subprocess.run = fake_run
-        try:
-            code, text = doctor.run_doctor(ssh=True)
-        finally:
-            subprocess.run = original
-        self.assertEqual(code, 1)
-        self.assertIn("失败 ssh your_eda_host", text)
-        self.assertIn("255", text)
-        self.assertIn("Operation timed out", text)
-        self.assertIn("ConnectTimeout=10", calls["argv"])
-        self.assertIn("ssh -o BatchMode=yes your_eda_host true", text)
+        code, text = doctor.run_doctor(ssh=True)
+        self.assertNotIn("ssh", text.lower())
+        self.assertNotIn("doctor --mcp", text.lower())
+        self.assertIn("结论：", text)
 
     def test_review_pack_lists_gate_and_runs(self):
         name = "revdemo"

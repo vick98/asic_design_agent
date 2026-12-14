@@ -382,6 +382,7 @@ def _request_from_args(args):
         "sys": args.sys,
         "module": args.module,
         "wave": args.wave,
+        "wave_format": getattr(args, "wave_format", "fst") or "fst",
         "coverage": args.coverage,
         "dry_run": args.dry_run,
         "compile_only": args.compile_only,
@@ -850,12 +851,6 @@ def cmd_milestone(args):
 
 
 def cmd_doctor(args):
-    if getattr(args, "mcp", False):
-        # doctor --mcp 检查远端 eda-mcp 安装与工具；`dbg doctor` 同口径。
-        from framework.doctor import run_mcp
-        code, text = run_mcp()
-        print(text)
-        return code
     from framework.doctor import run_doctor
     code, text = run_doctor(ssh=args.ssh)
     print(text)
@@ -866,26 +861,15 @@ def cmd_dbg(args):
     """`dbg <sys> ...` / `dbg doctor` 的 CLI 入口。
 
     转发给 dbg.run_dbg(root, name, argv)，打印返回文本并按其退出码退出
-    （0 成功 / 2 用法与校验错误 / 3 远端版本不一致）。
-    run 显式传 subprocess.run：extract 与 npi open 里的 rsync 步骤直接调用
-    注入的 run，run_dbg 缺省 None 会在 CLI 路径上炸，这里补齐（dbg.py 接口不动）。
+    （0 成功 / 2 用法与校验错误）。P4 起只有本地开源观察面。
     """
-    import subprocess as _sp
     from framework.dbg import run_dbg
     argv = list(args.argv or [])
     name = ""
     if argv and argv[0] != "doctor":
         name, argv = argv[0], argv[1:]
-    text, code = run_dbg(root_of(), name, argv, run=_sp.run)
+    text, code = run_dbg(root_of(), name, argv)
     print(text)
-    return code
-
-
-def cmd_eda_mcp(args):
-    """`eda-mcp install` 的 CLI 入口——同步镜像、安装到 EDA 主机并写 SOURCE_DIGEST。"""
-    from framework.eda_mcp_deploy import install
-    text, code = install(sync=not args.no_sync)
-    sys.stdout.write(text if text.endswith("\n") else text + "\n")
     return code
 
 
@@ -1232,7 +1216,10 @@ def main(argv=None):
     p.add_argument("--scenario", default="sys", choices=("sys", "module", "pubip"))
     p.add_argument("--sys", default="")
     p.add_argument("--module", default="")
-    p.add_argument("--wave", default="off", choices=("off", "fsdb", "vcd"))
+    p.add_argument("--wave", default="off", choices=("off", "all", "on-fail"),
+                   help="波形档位：off 不 dump（缺省）/ all 逐例 dump / on-fail 仅失败用例重放时 dump")
+    p.add_argument("--wave-format", dest="wave_format", default="fst", choices=("fst", "vcd"),
+                   help="波形格式：fst（缺省，Verilator --trace-fst）/ vcd（--trace）")
     p.add_argument("--coverage", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--compile-only", action="store_true")
@@ -1346,18 +1333,10 @@ def main(argv=None):
                         "必须存在且晚于产物最后一次修改")
     p = sub.add_parser("doctor")
     p.add_argument("--ssh", action="store_true")
-    p.add_argument("--mcp", action="store_true",
-                   help="检查远端 eda-mcp 安装与工具（SOURCE_DIGEST 一致性、"
-                        "远端 doctor、workspace_root、fsdbq）；dbg doctor 同口径")
-    p = sub.add_parser("dbg", help="EDA MCP 观察面封装：dbg <sys> waves|signals|wave|"
-                                   "value|extract|npi ...；dbg doctor 同 doctor --mcp")
+    p = sub.add_parser("dbg", help="开源调试观察面：dbg doctor 或 dbg <sys> "
+                                   "ctx|waves|signals|wave|value|extract|windows|diff|fsm")
     p.add_argument("argv", nargs=argparse.REMAINDER, metavar="...",
                    help="<子系统名> 或 doctor 打头，其后参数原样转给 dbg（不写 state.json）")
-    p = sub.add_parser("eda-mcp",
-                       help="把 toolchain/eda-mcp 安装到 EDA 主机并写 SOURCE_DIGEST（版本比对用）")
-    p.add_argument("action", choices=("install",))
-    p.add_argument("--no-sync", action="store_true",
-                   help="不先同步镜像，直接用当前镜像状态安装（缺省会先同步）")
     p = sub.add_parser("tick")
     p.add_argument("sys", help="两张清单（可推进的工作 / 需要开发者），每个工作包后跑一次")
     p.add_argument("--json", action="store_true",
@@ -1468,7 +1447,6 @@ def main(argv=None):
         "review": cmd_review,
         "doctor": cmd_doctor,
         "dbg": cmd_dbg,
-        "eda-mcp": cmd_eda_mcp,
         "tick": cmd_tick,
         "trace": cmd_trace,
         "milestone": cmd_milestone,

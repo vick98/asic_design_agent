@@ -34,6 +34,34 @@ package tb_pkg;
 //======================== 包级静态变量 =================================
     int                         g_case_cnt  = 0      ;//用例计数器（供 TB_CASE_BEGIN 宏切换波形文件使用）
 
+    //----------- 波形 dump 运行时开关与命名（TB_CASE_BEGIN 宏用，driver 控制） ------------
+    // tb_dump_on()：+DUMP=0 关掉本进程的 dump；缺省开。on-fail 重放用同一可执行文件，
+    // 只改这个 plusarg，不重新编译（方案 §6.1）。
+    function bit tb_dump_on();
+        int unsigned dump_on = 1;
+        if ($value$plusargs("DUMP=%d", dump_on)) begin
+        end
+        return (dump_on != 0);
+    endfunction
+
+    // tb_dump_path()：优先用 +WAVE_FILE=<前缀>（驱动按 module/variant/case/seed 生成唯一
+    // 前缀），否则退回 <tag>_case<N>.<ext>；扩展名只支持 FST/VCD（开源剖面）。
+    function string tb_dump_path(string tag, int case_no);
+        string prefix = "";
+        if ($value$plusargs("WAVE_FILE=%s", prefix) && (prefix != "")) begin
+`ifdef TB_DUMP_FST
+            return {prefix, ".fst"};
+`else
+            return {prefix, ".vcd"};
+`endif
+        end
+`ifdef TB_DUMP_FST
+        return $sformatf("%s_case%0d.fst", tag, case_no);
+`else
+        return $sformatf("%s_case%0d.vcd", tag, case_no);
+`endif
+    endfunction
+
 //======================== 基础事务类 =================================
 //----------- tb_item_base ------------
 // 事务基类：m_name 标识 + m_id 全局递增编号 + do_print 格式化描述

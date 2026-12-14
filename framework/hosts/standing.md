@@ -17,7 +17,7 @@
    **其余动作全自动**：闸门与独立审查记录齐备即完成，写进事件日志与简报，不打断开发者。每个工作包后跑 tick，按 `framework.py tick <sys>` 输出的两张清单（智能体下一步可做的工作 / 等待开发者的事项）行动。
 7. 执行与走查鼓励派给子代理并行做，但先按 `rules/methodology.md` 的"派工与并行"划文件归属：同一文件同一时间只有一个写入者，`state.json` 与 `hosts` 生成物只由主持者处理。
 8. 写入只用宿主的文件工具（`read`/`edit`/`write`）；**不得**用 `sed`/`awk`/`python`/`perl` 等脚本或 `cat`/`tee` 重定向改写文档、规格、RTL、规则与 `state.json`。脚本只允许生成**全新的派生物**（如旋转因子表 `.svh`），且生成器与产物一起登记、产物头部标"生成物，请勿手改"。理由与处置见 `rules/methodology.md` 的"派工与并行"。读控制信息（裁决、问题、状态、事件）也一律走命令：`decision list`/`similar`、`problem list`、`status --json`、`events`；不以取信息为目的打开 `state.json` 与 `*_status.md`/`*_decision.md`/`*_brief.md`（引擎渲染物，手改会在下一次事务被覆盖）。
-9. 调试取证据用 `python3 script/framework.py dbg <sys> …`——这是 EDA MCP 观察面，经 SSH 调远端 `eda-mcp`：`doctor` 自检、`signals`/`waves` 先看有什么、`wave` 出 WaveDrom 时序图、`extract` 按时钟沿与 valid 逐拍导出节点序列（整帧比对用它，**别往 TB 里插探针**）、`npi trace` 查 elaboration 后的真实驱动；静态×动态联立用 `trace`（驱动链带真实值回溯，`--x` 找 X 根因）与 `active`（某一拍哪条驱动在起作用，寄存器给 `--clock` 按采集沿取值）、`windows`（布尔表达式→成立区间）、`diff`（回归 pass/fail 首分歧定位）、`fsm`（状态寄存器实际转移表）；`ctx set` 定一套调试会话的默认用例/信号/时钟/窗口（后续命令自动继承，`fp` 行声明出处与继承项）。装法与自检：`python3 script/framework.py eda-mcp install`，再用 `python3 script/framework.py doctor --mcp` 看结论；MCP 客户端配置见仓库根 `.mcp.json`。细则见 `rules/waveform.md`、`rules/debug.md`。
+9. 调试取证据用 `python3 script/framework.py dbg <sys> …`——这是**本地开源观察面**（FST/VCD，无 MCP/SSH/商业工具）：`doctor` 自检、`waves`/`signals` 先看有什么、`wave` 出 WaveDrom 时序图、`value` 单点取值、`extract` 按时钟沿与 valid 逐拍导出节点序列（整帧比对用它，**别往 TB 里插探针**）、`windows` 找条件成立区间、`diff` 定位首分歧、`fsm` 出状态寄存器实际转移；`ctx set` 定一套调试会话的默认用例/信号/时钟/窗口（后续命令自动继承，`fp` 行声明出处与继承项）。安装：`python3 -m pip install ./toolchain/eda-mcp[wave]`，自检 `python3 script/framework.py dbg doctor`。不提供 `npi/trace/active/design/X 根因`。细则见 `rules/waveform.md`、`rules/debug.md`。
 
 <!-- ACTIONS_TABLE -->
 

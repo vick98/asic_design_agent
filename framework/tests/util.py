@@ -59,9 +59,15 @@ def copy_repo():
     parent = tempfile.mkdtemp(prefix="adf-test-")
     dest = os.path.join(parent, "repo")
     shutil.copytree(checkout_root(), dest, ignore=_ignore)
-    # 测试断言绑定出厂剖面（example）的脚本内容与 expect_versions 占位，
-    # 钉住副本的 active，不随开发机 toolchain/active 的指向漂移；
-    # 需要别的剖面的用例自行覆盖副本里的这一行。
+    # 商业示例已从生产剖面移除（P4）；测试需要的固定脚本文本迁移为测试夹具
+    # framework/tests/data/profiles/example，只在副本里恢复，不参与生产剖面选择。
+    fixture = os.path.join(checkout_root(), "framework", "tests", "data",
+                           "profiles", "example")
+    if os.path.isdir(fixture):
+        shutil.copytree(fixture, os.path.join(dest, "toolchain", "profiles", "example"),
+                        dirs_exist_ok=True)
+    # 测试断言绑定该夹具的脚本内容与 expect_versions 占位，钉住副本的 active，
+    # 不随开发机 toolchain/active 的指向漂移；需要别的剖面的用例自行覆盖这一行。
     with open(os.path.join(dest, "toolchain", "active"), "w", encoding="utf-8") as fh:
         fh.write("example\n")
     return parent, dest
